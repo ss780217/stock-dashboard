@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/chipspanel.tsx","./src/components/marketindices.tsx","./src/components/searchbar.tsx","./src/components/stockchart.tsx","./src/components/watchlist.tsx","./src/utils/format.ts"],"version":"5.9.3"}

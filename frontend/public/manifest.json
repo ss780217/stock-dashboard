@@ -1,0 +1,9 @@
+{
+  "name": "StockPulse TW 台股即時看盤",
+  "short_name": "台股看盤",
+  "description": "台股即時報價、K線技術指標、三大法人、融資融券與大戶籌碼儀表板",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0e11",
+  "theme_color": "#0b0e11"
+}
