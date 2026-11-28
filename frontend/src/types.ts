@@ -30,6 +30,16 @@ export interface StockQuote {
   lastDate: string | null
   tradeTime: string | null
   source: string
+  isMetricOnly?: boolean
+  metricType?: 'turnover' | 'fx' | 'breadth'
+  displayUnit?: string
+  subLabel?: string | null
+  estPrice?: number | null
+  estChange?: number | null
+  estChangePercent?: number | null
+  upCount?: number
+  downCount?: number
+  flatCount?: number
 }
 
 export interface CandlePoint {

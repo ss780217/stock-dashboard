@@ -65,19 +65,9 @@ UPSTASH_WATCHLIST_KEY = os.getenv("UPSTASH_WATCHLIST_KEY", "stockpulse:watchlist
 
 DEFAULT_WATCHLIST_GROUPS: list[dict[str, Any]] = [
     {
-        "id": "semi",
-        "name": "權值半導體",
-        "symbols": ["2330.TW", "2454.TW", "2317.TW", "2308.TW", "3711.TW", "2303.TW"],
-    },
-    {
-        "id": "etf",
-        "name": "高股息 / ETF",
-        "symbols": ["0050.TW", "0056.TW", "00878.TW", "00919.TW", "006208.TW"],
-    },
-    {
-        "id": "fin",
-        "name": "金融 / 航運",
-        "symbols": ["2881.TW", "2882.TW", "2891.TW", "2603.TW"],
+        "id": "default",
+        "name": "default",
+        "symbols": ["2330.TW", "2454.TW"],
     },
 ]
 
@@ -149,8 +139,6 @@ TW_STOCK_NAMES: dict[str, str] = {
 MAJOR_INDICES = [
     {"symbol": "^TWII", "mis": "tse_t00.tw", "name": "台灣加權指數", "shortName": "加權指數"},
     {"symbol": "^TWOII", "mis": "otc_o00.tw", "name": "櫃買指數 (OTC)", "shortName": "櫃買指數"},
-    {"symbol": "0050.TW", "mis": "tse_0050.tw", "name": "元大台灣50", "shortName": "台灣50"},
-    {"symbol": "2330.TW", "mis": "tse_2330.tw", "name": "台積電 (權值)", "shortName": "台積電"},
 ]
 
 
@@ -466,6 +454,251 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _load_twse_turnover_5ma(exclude_ymd: str | None = None) -> float | None:
+    """Fetch official TWSE daily market turnover (FMTQIK) and compute prior 5-day average (5MA) in 億元."""
+    cache_key = f"twse_turnover_5ma:{exclude_ymd or 'latest'}"
+    cached = _get_cache(cache_key, SCREENER_TTL)
+    if cached is not None:
+        return cached
+
+    now_tw = datetime.now(TW_TZ).date()
+    cur_month = now_tw.replace(day=1)
+    prev_month = (cur_month - timedelta(days=1)).replace(day=1)
+    query_dates = [prev_month.strftime("%Y%m%d"), cur_month.strftime("%Y%m%d")]
+
+    daily_vals: dict[str, float] = {}
+    try:
+        with httpx.Client(timeout=8.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            for qd in query_dates:
+                resp = client.get(
+                    "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK",
+                    params={"date": qd, "response": "json"},
+                )
+                if resp.status_code != 200:
+                    continue
+                j = resp.json()
+                if j.get("stat") != "OK" or not j.get("data"):
+                    continue
+                for row in j["data"]:
+                    if len(row) < 3:
+                        continue
+                    parts = str(row[0]).strip().split("/")
+                    if len(parts) != 3:
+                        continue
+                    try:
+                        ymd = f"{int(parts[0]) + 1911:04d}{int(parts[1]):02d}{int(parts[2]):02d}"
+                    except ValueError:
+                        continue
+                    amt_ntd = _parse_twse_num(row[2])
+                    if amt_ntd is not None and amt_ntd > 0:
+                        daily_vals[ymd] = amt_ntd / 1e8  # 億元
+    except Exception:
+        pass
+
+    sorted_days = sorted(d for d in daily_vals if not exclude_ymd or d < exclude_ymd)
+    if len(sorted_days) >= 3:
+        last5 = [daily_vals[d] for d in sorted_days[-5:]]
+        ma5 = round(sum(last5) / len(last5), 1)
+        _set_cache(cache_key, ma5)
+        return ma5
+    return None
+
+
+def _estimate_twse_turnover(cur_yi: float, trade_time: str | None) -> tuple[float, bool]:
+    """Project full-day TWSE market turnover (億元) using a realistic U-shaped intraday volume curve."""
+    if not trade_time:
+        return cur_yi, True
+    parts = trade_time.split(":")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return cur_yi, True
+    hh, mm = int(parts[0]), int(parts[1])
+    elapsed = (hh * 60 + mm) - (9 * 60)
+    if elapsed >= 270:
+        return cur_yi, True
+    if elapsed <= 0:
+        return cur_yi, False
+
+    curve = [
+        (0, 0.0),
+        (5, 0.06),
+        (15, 0.14),
+        (30, 0.23),
+        (60, 0.36),
+        (90, 0.46),
+        (120, 0.55),
+        (150, 0.63),
+        (180, 0.71),
+        (210, 0.80),
+        (240, 0.89),
+        (265, 0.96),
+        (270, 1.0),
+    ]
+    weight = 1.0
+    for (t0, w0), (t1, w1) in zip(curve, curve[1:]):
+        if t0 <= elapsed <= t1:
+            frac = (elapsed - t0) / (t1 - t0) if t1 > t0 else 0.0
+            weight = w0 + frac * (w1 - w0)
+            break
+    est_yi = round(cur_yi / max(0.05, weight), 1)
+    return est_yi, False
+
+
+def _fetch_twse_turnover_cards() -> list[dict[str, Any]]:
+    """Fetch real-time TWSE cumulative turnover & projected full-day turnover vs 5MA."""
+    try:
+        with httpx.Client(timeout=6.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get(
+                "https://mis.twse.com.tw/stock/api/getChartOhlc.jsp",
+                params={"ex": "tse", "ch": "t00.tw", "fqy": "1"},
+            )
+            if resp.status_code != 200:
+                return []
+            info_arr = resp.json().get("infoArray") or []
+            if not info_arr:
+                return []
+            info = info_arr[0]
+            v_mil = _safe_float(info.get("v"))
+            if v_mil is None or v_mil <= 0:
+                return []
+            cur_yi = round(v_mil / 100.0, 1)  # 百萬元 -> 億元
+            t_str = str(info.get("t") or "")
+            d_ymd = str(info.get("d") or "")
+
+            est_yi, is_closed = _estimate_twse_turnover(cur_yi, t_str)
+            ma5_yi = _load_twse_turnover_5ma(exclude_ymd=d_ymd or None)
+
+            cur_diff = round(cur_yi - ma5_yi, 1) if ma5_yi else None
+            cur_pct = round(((cur_yi - ma5_yi) / ma5_yi) * 100.0, 1) if ma5_yi and ma5_yi > 0 else None
+            est_diff = round(est_yi - ma5_yi, 1) if ma5_yi else None
+            est_pct = round(((est_yi - ma5_yi) / ma5_yi) * 100.0, 1) if ma5_yi and ma5_yi > 0 else None
+            sub_ma5 = f"5MA {ma5_yi:,.0f}億" if ma5_yi else None
+
+            return [
+                {
+                    "symbol": "TWSE_TURNOVER",
+                    "code": "TURNOVER",
+                    "name": "大盤成交值",
+                    "fullName": "上市大盤累積與全天預估成交金額（對比 5MA）",
+                    "exchange": "上市",
+                    "price": cur_yi,
+                    "previousClose": ma5_yi,
+                    "open": None,
+                    "dayHigh": None,
+                    "dayLow": None,
+                    "upLimit": None,
+                    "downLimit": None,
+                    "change": cur_diff,
+                    "changePercent": cur_pct,
+                    "estPrice": est_yi,
+                    "estChange": est_diff,
+                    "estChangePercent": est_pct,
+                    "volume": None,
+                    "lastDate": None,
+                    "tradeTime": "已收盤" if is_closed else (t_str[:5] if t_str else "盤中"),
+                    "source": "TWSE即時",
+                    "isMetricOnly": True,
+                    "metricType": "turnover",
+                    "displayUnit": "億",
+                    "subLabel": sub_ma5,
+                },
+            ]
+    except Exception:
+        return []
+
+
+def _fetch_usdtwd_card() -> dict[str, Any] | None:
+    """Fetch USD/TWD exchange rate via yfinance (cached 60s)."""
+    cached = _get_cache("fx_usdtwd_card", 60)
+    if cached is not None:
+        return cached
+    try:
+        hist = yf.Ticker("TWD=X").history(period="5d", interval="1d", auto_adjust=False)
+        if hist is None or hist.empty:
+            return None
+        closes = hist["Close"].dropna()
+        if len(closes) == 0:
+            return None
+        cur = round(float(closes.iloc[-1]), 3)
+        prev = round(float(closes.iloc[-2]), 3) if len(closes) >= 2 else cur
+        chg = round(cur - prev, 3)
+        chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+        sub = "升值偏多" if chg < -0.002 else ("貶值偏空" if chg > 0.002 else "平盤")
+        card = {
+            "symbol": "FX_USDTWD",
+            "code": "USDTWD",
+            "name": "台幣匯率",
+            "fullName": "USD/TWD 美元兌新台幣匯率（下跌=台幣升值偏多）",
+            "exchange": "外匯",
+            "price": cur,
+            "previousClose": prev,
+            "open": None,
+            "dayHigh": None,
+            "dayLow": None,
+            "upLimit": None,
+            "downLimit": None,
+            "change": chg,
+            "changePercent": chg_pct,
+            "volume": None,
+            "lastDate": None,
+            "tradeTime": None,
+            "source": "Yahoo外匯",
+            "isMetricOnly": True,
+            "metricType": "fx",
+            "subLabel": sub,
+        }
+        _set_cache("fx_usdtwd_card", card)
+        return card
+    except Exception:
+        return None
+
+
+def _fetch_adv_dec_card() -> dict[str, Any] | None:
+    """Compute real-time advancing vs declining stock counts across top 120 mainstream TWSE stocks."""
+    cached = _get_cache("twse_adv_dec_card", 30)
+    if cached is not None:
+        return cached
+    try:
+        pool = _load_live_screener_pool(force_refresh=False)
+        items = pool.get("items") or []
+        if not items:
+            return None
+        up_cnt = sum(1 for it in items if (it.get("change") or 0) > 0)
+        down_cnt = sum(1 for it in items if (it.get("change") or 0) < 0)
+        flat_cnt = len(items) - up_cnt - down_cnt
+        total = len(items)
+        up_pct = round((up_cnt / total) * 100.0, 1) if total > 0 else 0.0
+        card = {
+            "symbol": "TWSE_ADV_DEC",
+            "code": "ADV_DEC",
+            "name": "即時漲跌家數",
+            "fullName": f"上市前 {total} 大主流股即時上漲／下跌家數（防拉積盤失真）",
+            "exchange": "上市",
+            "price": up_pct,
+            "previousClose": 50.0,
+            "open": None,
+            "dayHigh": None,
+            "dayLow": None,
+            "upLimit": None,
+            "downLimit": None,
+            "change": round(up_pct - 50.0, 1),
+            "changePercent": up_pct,
+            "volume": None,
+            "lastDate": None,
+            "tradeTime": None,
+            "source": "TWSE即時",
+            "isMetricOnly": True,
+            "metricType": "breadth",
+            "upCount": up_cnt,
+            "downCount": down_cnt,
+            "flatCount": flat_cnt,
+            "subLabel": f"漲比 {up_pct:.0f}%",
+        }
+        _set_cache("twse_adv_dec_card", card)
+        return card
+    except Exception:
+        return None
+
+
 @app.get("/api/market-indices")
 def get_market_indices() -> dict[str, Any]:
     cached = _get_cache("tw_indices", INDICES_TTL)
@@ -473,7 +706,15 @@ def get_market_indices() -> dict[str, Any]:
         return cached
 
     symbols = [m["symbol"] for m in MAJOR_INDICES]
-    mis_data = _fetch_twse_mis_batch(symbols)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_mis = pool.submit(_fetch_twse_mis_batch, symbols)
+        f_turn = pool.submit(_fetch_twse_turnover_cards)
+        f_fx = pool.submit(_fetch_usdtwd_card)
+        f_adv = pool.submit(_fetch_adv_dec_card)
+        mis_data = f_mis.result()
+        turnover_cards = f_turn.result()
+        fx_card = f_fx.result()
+        adv_card = f_adv.result()
 
     indices: list[dict[str, Any]] = []
     for meta in MAJOR_INDICES:
@@ -484,6 +725,12 @@ def get_market_indices() -> dict[str, Any]:
         q["name"] = meta["shortName"]
         q["fullName"] = meta["name"]
         indices.append(q)
+
+    indices.extend(turnover_cards)
+    if fx_card:
+        indices.append(fx_card)
+    if adv_card:
+        indices.append(adv_card)
 
     payload = {"indices": indices, "updatedAt": int(time.time() * 1000)}
     _set_cache("tw_indices", payload)

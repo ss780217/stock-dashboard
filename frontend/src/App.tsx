@@ -36,19 +36,9 @@ import { formatLots, formatPrice, formatSigned, getTrendColors } from './utils/f
 
 const DEFAULT_GROUPS: WatchlistGroup[] = [
   {
-    id: 'semi',
-    name: '權值半導體',
-    symbols: ['2330.TW', '2454.TW', '2317.TW', '2308.TW', '3711.TW', '2303.TW'],
-  },
-  {
-    id: 'etf',
-    name: '高股息 / ETF',
-    symbols: ['0050.TW', '0056.TW', '00878.TW', '00919.TW', '006208.TW'],
-  },
-  {
-    id: 'fin',
-    name: '金融 / 航運',
-    symbols: ['2881.TW', '2882.TW', '2891.TW', '2603.TW'],
+    id: 'default',
+    name: 'default',
+    symbols: ['2330.TW', '2454.TW'],
   },
 ]
 
