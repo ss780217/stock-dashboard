@@ -407,8 +407,8 @@ export function ScreenerPanel({
               </button>
             </div>
 
-            {/* Right: Market Status Readouts */}
-            <div className="flex items-center gap-2 flex-wrap">
+            {/* Right: Top-Down Macro Readouts (TAIEX + Breadth + SOX) */}
+            <div className="flex items-center gap-1.5 flex-wrap">
               {data && data.marketAboveMa20 !== null && (
                 <span
                   className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border font-semibold transition-opacity ${
@@ -443,8 +443,110 @@ export function ScreenerPanel({
                   <span>5日大盤 {formatSigned(data.marketReturn5d, '%')}</span>
                 </span>
               )}
+              {data && data.marketBreadthPct !== null && data.marketBreadthPct !== undefined && (
+                <InfoTooltip
+                  guide={{
+                    title: '台股市場廣度（站上 MA20 股票比例）',
+                    formula: '主流上市股收盤站上 20 日均線的家數百分比。',
+                    meaning: '2年期回測：廣度 >55% 時 10日均報 +1.61%；廣度 <40% 驟降至 -2.03%（比單看加權指數更能防「拉積盤」失真）；>75% 則為短線過熱警訊。',
+                  }}
+                >
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border font-mono cursor-help transition-opacity ${
+                      loading || refreshing
+                        ? 'bg-slate-800/60 text-slate-400 border-[#2a3142] opacity-70'
+                        : data.marketBreadthPct < 40
+                          ? 'bg-[#0ecb81]/15 text-[#0ecb81] border-[#0ecb81]/35'
+                          : data.marketBreadthPct > 75
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                            : 'bg-[#0b0e11] text-slate-200 border-[#232936]'
+                    }`}
+                  >
+                    {(loading || refreshing) && (
+                      <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                    )}
+                    <span>
+                      廣度 {data.marketBreadthPct.toFixed(0)}%
+                      {data.marketBreadthPct < 40 ? ' 偏弱' : data.marketBreadthPct > 75 ? ' 過熱' : ''}
+                    </span>
+                  </span>
+                </InfoTooltip>
+              )}
+              {data && data.soxReturn5d !== null && data.soxReturn5d !== undefined && (
+                <InfoTooltip
+                  guide={{
+                    title: '美股費城半導體（^SOX）前日狀態',
+                    meaning: '台股與費半高度連動。2年期回測：費半站上 MA20 時台股 10日均報 +1.93%；跌破 MA20 時掉至 -0.82%。',
+                  }}
+                >
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border font-mono cursor-help transition-opacity ${
+                      loading || refreshing
+                        ? 'bg-slate-800/60 text-slate-400 border-[#2a3142] opacity-70'
+                        : data.soxAboveMa20
+                          ? 'bg-[#0b0e11] text-rose-300 border-rose-500/25'
+                          : 'bg-[#0b0e11] text-emerald-300 border-emerald-500/25'
+                    }`}
+                  >
+                    {(loading || refreshing) && (
+                      <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                    )}
+                    <span>費半 {formatSigned(data.soxReturn5d, '%')}</span>
+                  </span>
+                </InfoTooltip>
+              )}
             </div>
           </div>
+
+          {/* Top-Down Sector Wind-Tunnel Strip */}
+          {data && ((data.topSectors && data.topSectors.length > 0) || (data.weakSectors && data.weakSectors.length > 0)) && (
+            <div
+              className={`rounded-md bg-[#0b0e11] border border-[#1e2433] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] transition-opacity ${
+                loading || refreshing ? 'opacity-60' : ''
+              }`}
+            >
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <InfoTooltip
+                  guide={{
+                    title: '強勢族群風口（近 5 日產業均漲幅前段）',
+                    meaning: '2年期回測：站在前 3 強勢風口族群的個股 10 日均報 +2.04%，明顯優於破線弱勢族群（-0.99%）。括號內為該族群站上 MA20 比例。',
+                  }}
+                >
+                  <span className="text-amber-300 font-semibold cursor-help">🔥 風口族群</span>
+                </InfoTooltip>
+                {data.topSectors && data.topSectors.length > 0 ? (
+                  data.topSectors.map((sec) => (
+                    <span
+                      key={sec.sector}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#f6465d]/10 border border-[#f6465d]/25 text-slate-200 font-mono text-[10px]"
+                    >
+                      <span className="font-sans font-medium text-slate-100">{sec.sector}</span>
+                      <span className="text-[#f6465d] font-semibold">{formatSigned(sec.avgReturn5d, '%', 1)}</span>
+                      {sec.breadthPct !== null && (
+                        <span className="text-slate-400">({sec.breadthPct.toFixed(0)}%)</span>
+                      )}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-slate-500 text-[10px]">今日無正報酬強勢族群</span>
+                )}
+              </div>
+              {data.weakSectors && data.weakSectors.length > 0 && (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-slate-400 font-semibold">🧊 弱勢族群</span>
+                  {data.weakSectors.map((sec) => (
+                    <span
+                      key={sec.sector}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0ecb81]/10 border border-[#0ecb81]/25 text-slate-300 font-mono text-[10px]"
+                    >
+                      <span className="font-sans">{sec.sector}</span>
+                      <span className="text-[#0ecb81] font-semibold">{formatSigned(sec.avgReturn5d, '%', 1)}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Highlighted 3 Backtested 60%+ Bullish Combo Strategies */}
@@ -869,6 +971,19 @@ export function ScreenerPanel({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-semibold text-slate-100">{item.name}</span>
                           <span className="text-[11px] font-mono text-slate-400">{item.code}</span>
+                          {item.sector && (
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                                item.isHotSector
+                                  ? 'bg-[#f6465d]/15 text-rose-200 border-[#f6465d]/35'
+                                  : item.isWeakSector
+                                    ? 'bg-[#0ecb81]/10 text-emerald-300 border-[#0ecb81]/25'
+                                    : 'bg-[#1a2030] text-slate-400 border-[#262e40]'
+                              }`}
+                            >
+                              {item.isHotSector ? `🔥 ${item.sector}` : item.sector}
+                            </span>
+                          )}
                           {item.isTrustFirstBuy && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/35">
                               投信首買

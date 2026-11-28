@@ -150,10 +150,21 @@ export type ScreenerStrategy =
   | 'value_div'
 export type ScreenerInvestor = 'total' | 'foreign' | 'trust'
 
+export interface SectorMomentum {
+  sector: string
+  count: number
+  avgReturn5d: number
+  breadthPct: number | null
+}
+
 export interface ScreenerItem {
   symbol: string
   code: string
   name: string
+  sector?: string
+  aboveMa20?: boolean | null
+  isHotSector?: boolean
+  isWeakSector?: boolean
   exchange: string
   isEtf: boolean
   price: number
@@ -233,6 +244,11 @@ export interface ScreenerResponse {
   totalScanned: number
   marketReturn5d: number | null
   marketAboveMa20: boolean | null
+  marketBreadthPct?: number | null
+  soxReturn5d?: number | null
+  soxAboveMa20?: boolean | null
+  topSectors?: SectorMomentum[]
+  weakSectors?: SectorMomentum[]
   strategy: ScreenerStrategy
   counts: Record<ScreenerStrategy, number>
   forwardSummary?: ScreenerForwardSummary | null

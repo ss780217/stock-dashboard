@@ -1240,6 +1240,65 @@ def _load_tdcc_over400_map() -> dict[str, float]:
     return over400_map
 
 
+TWSE_SECTOR_NAMES: dict[str, str] = {
+    "01": "水泥", "02": "食品", "03": "塑膠", "04": "紡織", "05": "電機機械",
+    "06": "電器電纜", "08": "玻璃陶瓷", "09": "造紙", "10": "鋼鐵", "11": "橡膠",
+    "12": "汽車", "14": "建材營造", "15": "航運", "16": "觀光餐旅", "17": "金融保險",
+    "18": "貿易百貨", "19": "綜合", "20": "其他", "21": "化學", "22": "生技醫療",
+    "23": "油電燃氣", "24": "半導體", "25": "電腦週邊", "26": "光電", "27": "通信網路",
+    "28": "電子零組件", "29": "電子通路", "30": "資訊服務", "31": "其他電子",
+    "32": "文化創意", "33": "農業科技", "34": "電子商務", "35": "綠能環保",
+    "36": "數位雲端", "37": "運動休閒", "38": "居家生活",
+}
+
+
+def _load_sector_map() -> dict[str, str]:
+    """Fetch official TWSE listed company industry classification (cached 6h)."""
+    cached = _get_cache("twse_sector_map", TDCC_TTL)
+    if cached is not None:
+        return cached
+    result: dict[str, str] = {}
+    try:
+        with httpx.Client(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get("https://openapi.twse.com.tw/v1/opendata/t187ap03_L")
+            if resp.status_code == 200:
+                for row in resp.json():
+                    code = str(row.get("公司代號", "")).strip()
+                    sec_id = str(row.get("產業別", "")).strip()
+                    if code and sec_id:
+                        result[code] = TWSE_SECTOR_NAMES.get(sec_id, f"產業{sec_id}")
+        if result:
+            _set_cache("twse_sector_map", result)
+    except Exception:
+        pass
+    return result
+
+
+def _fetch_sox_regime(as_of: str | None = None) -> tuple[float | None, bool | None]:
+    """Compute Philadelphia Semiconductor Index (^SOX) 5D return % and above-MA20 regime."""
+    try:
+        df = yf.Ticker("^SOX").history(period="6mo", interval="1d", auto_adjust=False)
+        if df is not None and not df.empty:
+            if as_of:
+                # Strictly prior US session to avoid lookahead relative to TW as_of close
+                df = df[df.index.strftime("%Y-%m-%d") < as_of]
+            closes = df["Close"].dropna()
+            if len(closes) >= 20:
+                c_now = _safe_float(closes.iloc[-1])
+                c_5d = _safe_float(closes.iloc[-6]) if len(closes) >= 6 else None
+                ma20 = _safe_float(closes.tail(20).mean())
+                ret5 = (
+                    round(((c_now - c_5d) / c_5d) * 100.0, 2)
+                    if c_now is not None and c_5d is not None and c_5d > 0
+                    else None
+                )
+                above_ma20 = (c_now >= ma20) if (c_now is not None and ma20 is not None) else None
+                return ret5, above_ma20
+    except Exception:
+        pass
+    return None, None
+
+
 def _fetch_taiex_regime(as_of: str | None = None) -> tuple[float | None, bool | None]:
     """Compute TAIEX (^TWII) 5-day return % and whether TAIEX is above MA20 (up to as_of date)."""
     try:
@@ -1341,6 +1400,7 @@ def _load_screener_technicals(
             o_now = _safe_float(o.iloc[-1])
             h_now = _safe_float(h.iloc[-1])
             c_now = _safe_float(c.iloc[-1])
+            ma20_now = _safe_float(ma20.iloc[-1])
             bb_lo_now = _safe_float(bb_lo.iloc[-1])
             bb_up_now = _safe_float(bb_up.iloc[-1])
             bb_w_prev = _safe_float(bb_width.iloc[-2]) if len(bb_width) >= 2 else None
@@ -1388,6 +1448,7 @@ def _load_screener_technicals(
                 "rsi14": round(rsi_now, 1) if rsi_now is not None else None,
                 "kVal": round(k_now, 1) if k_now is not None else None,
                 "bbWidth": round(bb_w_now, 1) if bb_w_now is not None else None,
+                "aboveMa20": bool(c_now >= ma20_now) if (c_now is not None and ma20_now is not None) else None,
                 "obvWeak": obv_weak,
                 "upperShadowPct": upper_shadow_pct,
                 "isTripleOversold": is_triple_oversold,
@@ -1550,10 +1611,12 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
         cur -= timedelta(days=1)
 
     valid_days: list[tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_bwibbu = pool.submit(_load_bwibbu_map)
         f_whale = pool.submit(_load_tdcc_over400_map)
+        f_sector = pool.submit(_load_sector_map)
         f_mkt = pool.submit(_fetch_taiex_regime, as_of)
+        f_sox = pool.submit(_fetch_sox_regime, as_of)
 
         for res in pool.map(_fetch_twse_day_bundle, candidates[:8]):
             if res is not None:
@@ -1565,7 +1628,9 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 
         bwibbu_map = f_bwibbu.result()
         whale_map = f_whale.result()
+        sector_map = f_sector.result()
         market_ret_5d, market_above_ma20 = f_mkt.result()
+        sox_ret_5d, sox_above_ma20 = f_sox.result()
 
     valid_days.sort(key=lambda x: x[0], reverse=True)
     valid_days = valid_days[:6]
@@ -1709,6 +1774,8 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 "symbol": symbol,
                 "code": code,
                 "name": name,
+                "sector": sector_map.get(code, ""),
+                "aboveMa20": tech_info.get("aboveMa20"),
                 "exchange": "上市",
                 "isEtf": is_etf,
                 "price": close_p,
@@ -1764,12 +1831,57 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
             }
         )
 
+    # Top-Down Market Breadth (% of top liquid stocks above MA20) & Sector Momentum Rankings
+    breadth_vals = [it["aboveMa20"] for it in items if it.get("aboveMa20") is not None]
+    market_breadth_pct = (
+        round((sum(1 for b in breadth_vals if b) / len(breadth_vals)) * 100.0, 1)
+        if breadth_vals
+        else None
+    )
+
+    sec_buckets: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        sec = it.get("sector") or ""
+        if sec and not it["isEtf"] and it["volume"] >= 500 and it["return5d"] is not None:
+            sec_buckets.setdefault(sec, []).append(it)
+
+    sector_stats: list[dict[str, Any]] = []
+    for sec, bucket in sec_buckets.items():
+        if len(bucket) < 3:
+            continue
+        avg_r5 = round(sum(float(x["return5d"]) for x in bucket) / len(bucket), 2)
+        b_list = [x["aboveMa20"] for x in bucket if x.get("aboveMa20") is not None]
+        sec_br = round((sum(1 for b in b_list if b) / len(b_list)) * 100.0, 1) if b_list else None
+        sector_stats.append(
+            {
+                "sector": sec,
+                "count": len(bucket),
+                "avgReturn5d": avg_r5,
+                "breadthPct": sec_br,
+            }
+        )
+    sector_stats.sort(key=lambda x: x["avgReturn5d"], reverse=True)
+    top_sectors = [s for s in sector_stats[:4] if s["avgReturn5d"] > 0]
+    weak_sectors = [s for s in reversed(sector_stats[-3:]) if s["avgReturn5d"] < 0]
+    hot_sector_names = {s["sector"] for s in top_sectors[:3]}
+    weak_sector_names = {s["sector"] for s in weak_sectors[:3]}
+
+    for it in items:
+        sec = it.get("sector") or ""
+        it["isHotSector"] = sec in hot_sector_names
+        it["isWeakSector"] = sec in weak_sector_names
+
     universe = {
         "asOfDate": as_of_date,
         "tradingDays": trading_dates,
         "totalScanned": len(items),
         "marketReturn5d": market_ret_5d,
         "marketAboveMa20": market_above_ma20,
+        "marketBreadthPct": market_breadth_pct,
+        "soxReturn5d": sox_ret_5d,
+        "soxAboveMa20": sox_above_ma20,
+        "topSectors": top_sectors,
+        "weakSectors": weak_sectors,
         "items": items,
     }
     _set_cache(cache_key, universe)
@@ -1947,6 +2059,11 @@ def get_screener(
         "totalScanned": universe["totalScanned"],
         "marketReturn5d": universe["marketReturn5d"],
         "marketAboveMa20": universe["marketAboveMa20"],
+        "marketBreadthPct": universe.get("marketBreadthPct"),
+        "soxReturn5d": universe.get("soxReturn5d"),
+        "soxAboveMa20": universe.get("soxAboveMa20"),
+        "topSectors": universe.get("topSectors", []),
+        "weakSectors": universe.get("weakSectors", []),
         "strategy": strategy,
         "counts": {
             "margin_triple_buy": len(margin_triple_buy_matches),
