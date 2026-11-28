@@ -4,7 +4,7 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+TW_TZ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="StockPulse TW API", version="2.0.0")
 
@@ -27,14 +30,45 @@ app.add_middleware(
 )
 
 FINMIND_TOKEN = os.getenv("FINMIND_TOKEN", "").strip()
+WATCHLIST_FILE = Path(
+    os.getenv(
+        "WATCHLIST_FILE",
+        str(Path(__file__).resolve().parent / "data" / "watchlist.json"),
+    )
+)
+UPSTASH_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+UPSTASH_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+UPSTASH_WATCHLIST_KEY = os.getenv("UPSTASH_WATCHLIST_KEY", "stockpulse:watchlist_v1").strip()
+
+DEFAULT_WATCHLIST_GROUPS: list[dict[str, Any]] = [
+    {
+        "id": "semi",
+        "name": "權值半導體",
+        "symbols": ["2330.TW", "2454.TW", "2317.TW", "2308.TW", "3711.TW", "2303.TW"],
+    },
+    {
+        "id": "etf",
+        "name": "高股息 / ETF",
+        "symbols": ["0050.TW", "0056.TW", "00878.TW", "00919.TW", "006208.TW"],
+    },
+    {
+        "id": "fin",
+        "name": "金融 / 航運",
+        "symbols": ["2881.TW", "2882.TW", "2891.TW", "2603.TW"],
+    },
+]
 
 # In-memory TTL caches
 _cache: dict[str, tuple[float, Any]] = {}
 QUOTE_TTL = 10  # 10s for real-time TWSE MIS quotes
 INDICES_TTL = 10
+INTRADAY_TTL = 15  # 15s for 1D intraday 1-min chart
 HISTORY_TTL = 180
 CHIPS_TTL = 7200  # 2 hours (updated once daily after market close)
 TDCC_TTL = 21600  # 6 hours (updated weekly on Fridays)
+SCREENER_TTL = 3600  # 1 hour (daily post-close full-market TWSE screener)
+LIVE_SCREENER_TTL = 25  # 25s cache for intraday live screener (gentle on TWSE MIS)
+_last_live_screener_snapshot: dict[str, Any] | None = None
 
 # Popular Taiwan stocks dictionary (supports instant Chinese search & friendly display)
 TW_STOCK_NAMES: dict[str, str] = {
@@ -315,6 +349,95 @@ def _fetch_yf_fallback_quote(symbol: str, custom_name: str | None = None) -> dic
     }
 
 
+class WatchlistGroupModel(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=64)
+    symbols: list[str] = Field(default_factory=list)
+
+
+class WatchlistPayload(BaseModel):
+    groups: list[WatchlistGroupModel] = Field(..., min_length=1)
+
+
+def _read_watchlist_storage() -> tuple[list[dict[str, Any]] | None, str]:
+    import json
+
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(
+                    f"{UPSTASH_URL}/get/{UPSTASH_WATCHLIST_KEY}",
+                    headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+                )
+                if resp.status_code == 200:
+                    raw = resp.json().get("result")
+                    if raw:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, list) and parsed:
+                            return parsed, "upstash"
+        except Exception:
+            pass
+        return None, "upstash"
+
+    if WATCHLIST_FILE.exists():
+        try:
+            parsed = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("groups"), list) and parsed["groups"]:
+                return parsed["groups"], "file"
+            if isinstance(parsed, list) and parsed:
+                return parsed, "file"
+        except Exception:
+            pass
+    return None, "file"
+
+
+def _write_watchlist_storage(groups: list[dict[str, Any]]) -> str:
+    import json
+
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.post(
+                f"{UPSTASH_URL}/set/{UPSTASH_WATCHLIST_KEY}",
+                headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+                content=json.dumps(groups, ensure_ascii=False),
+            )
+            if resp.status_code != 200:
+                raise HTTPException(status_code=502, detail="雲端自選股寫入失敗")
+        return "upstash"
+
+    WATCHLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = WATCHLIST_FILE.with_suffix(".json.tmp")
+    payload = {"updatedAt": int(time.time() * 1000), "groups": groups}
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(WATCHLIST_FILE)
+    return "file"
+
+
+@app.get("/api/watchlist")
+def get_watchlist() -> dict[str, Any]:
+    stored, storage = _read_watchlist_storage()
+    if stored is not None:
+        return {"groups": stored, "exists": True, "storage": storage}
+    return {"groups": DEFAULT_WATCHLIST_GROUPS, "exists": False, "storage": storage}
+
+
+@app.put("/api/watchlist")
+def save_watchlist(body: WatchlistPayload) -> dict[str, Any]:
+    cleaned: list[dict[str, Any]] = []
+    for g in body.groups:
+        seen: set[str] = set()
+        syms: list[str] = []
+        for s in g.symbols:
+            u = s.strip().upper()
+            if u and u not in seen:
+                seen.add(u)
+                syms.append(u)
+        cleaned.append({"id": g.id.strip(), "name": g.name.strip(), "symbols": syms})
+
+    storage = _write_watchlist_storage(cleaned)
+    return {"groups": cleaned, "exists": True, "storage": storage, "updatedAt": int(time.time() * 1000)}
+
+
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -376,12 +499,12 @@ def get_quotes(symbols: str = Query(..., description="Comma-separated Taiwan tic
     return payload
 
 
-RANGE_LOOKBACK_MAP: dict[str, tuple[str, int]] = {
-    "1mo": ("6mo", 23),
-    "3mo": ("1y", 66),
-    "6mo": ("1y", 130),
-    "1y": ("2y", 255),
-    "2y": ("5y", 505),
+RANGE_INITIAL_BARS: dict[str, int] = {
+    "1mo": 23,
+    "3mo": 66,
+    "6mo": 130,
+    "1y": 255,
+    "2y": 505,
 }
 
 
@@ -395,24 +518,221 @@ def _compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-@app.get("/api/history/{symbol}")
-def get_history(
-    symbol: str,
-    range: str = Query("3mo", pattern="^(1mo|3mo|6mo|1y|2y)$"),
-) -> dict[str, Any]:
-    sym = symbol.strip().upper()
-    cache_key = f"tw_history:{sym}:{range}"
-    cached = _get_cache(cache_key, HISTORY_TTL)
+def _build_intraday_history(sym: str) -> dict[str, Any]:
+    """Fetch 09:00-13:30 1-minute intraday bars + VWAP + previous close, merged with latest TWSE MIS quote."""
+    cache_key = f"tw_history:{sym}:1d"
+    cached = _get_cache(cache_key, INTRADAY_TTL)
     if cached is not None:
         return cached
 
-    fetch_period, display_bars = RANGE_LOOKBACK_MAP.get(range, ("1y", 66))
+    def _fetch_1m(ticker_sym: str) -> tuple[pd.DataFrame, yf.Ticker]:
+        tk = yf.Ticker(ticker_sym)
+        frame = tk.history(period="1d", interval="1m", auto_adjust=False)
+        if frame is None or frame.empty:
+            frame = tk.history(period="5d", interval="1m", auto_adjust=False)
+        return frame, tk
 
-    # Try symbol directly; if .TW fails for an OTC stock, try .TWO
-    df = yf.Ticker(sym).history(period=fetch_period, interval="1d", auto_adjust=False)
+    df, tk = _fetch_1m(sym)
     if (df is None or df.empty) and sym.endswith(".TW"):
         alt = f"{sym[:-3]}.TWO"
-        df = yf.Ticker(alt).history(period=fetch_period, interval="1d", auto_adjust=False)
+        df, tk = _fetch_1m(alt)
+
+    if df is None or df.empty:
+        raise HTTPException(status_code=404, detail=f"找不到 {sym} 的當日分時資料")
+
+    df = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+    if df.empty:
+        raise HTTPException(status_code=404, detail=f"找不到 {sym} 的有效分時資料")
+
+    # Convert timestamps to Taiwan time (UTC+8) and keep the latest trading session
+    if df.index.tz is None:
+        df.index = df.index.tz_localize(TW_TZ)
+    else:
+        df.index = df.index.tz_convert(TW_TZ)
+
+    latest_date = df.index[-1].date()
+    df = df[df.index.date == latest_date].copy()
+    session_date = latest_date.strftime("%Y-%m-%d")
+
+    session_start_dt = datetime(latest_date.year, latest_date.month, latest_date.day, 9, 0, 0, tzinfo=TW_TZ)
+    session_end_dt = datetime(latest_date.year, latest_date.month, latest_date.day, 13, 30, 0, tzinfo=TW_TZ)
+    session_start = int(session_start_dt.timestamp())
+    session_end = int(session_end_dt.timestamp())
+
+    # Fetch TWSE MIS quote for accurate previousClose and latest intraday/closing print
+    mis_quote = _fetch_twse_mis_batch([sym]).get(sym)
+    prev_close: float | None = mis_quote.get("previousClose") if mis_quote else None
+    if prev_close is None:
+        try:
+            fi = tk.fast_info
+            prev_close = _safe_float(fi.get("previous_close") if hasattr(fi, "get") else getattr(fi, "previous_close", None))
+        except Exception:
+            prev_close = None
+    if prev_close is None:
+        try:
+            daily_df = tk.history(period="5d", interval="1d", auto_adjust=False)
+            if daily_df is not None and len(daily_df) >= 2:
+                prev_close = _safe_float(daily_df.iloc[-2].get("Close"))
+        except Exception:
+            prev_close = None
+
+    is_index = sym.startswith("^")
+
+    # Build normalized minute bars keyed by epoch seconds
+    bars_by_ts: dict[int, dict[str, Any]] = {}
+    for idx, row in df.iterrows():
+        dt = idx.to_pydatetime().replace(second=0, microsecond=0)
+        ts = int(dt.timestamp())
+        if ts < session_start or ts > session_end:
+            continue
+        o = _safe_float(row["Open"])
+        h = _safe_float(row["High"])
+        l = _safe_float(row["Low"])
+        c = _safe_float(row["Close"])
+        v = _safe_int(row.get("Volume")) or 0
+        if None in (o, h, l, c):
+            continue
+        bars_by_ts[ts] = {"open": o, "high": h, "low": l, "close": c, "vol_raw": max(0, v)}
+
+    # Merge latest TWSE MIS print if it belongs to the same trading date (captures live tick & 13:30 close auction)
+    if mis_quote and mis_quote.get("lastDate") == session_date and mis_quote.get("price") is not None and bars_by_ts:
+        mis_price = float(mis_quote["price"])
+        trade_time_str = mis_quote.get("tradeTime") or ""
+        parts = trade_time_str.split(":")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            hh, mm = int(parts[0]), int(parts[1])
+            mis_dt = datetime(latest_date.year, latest_date.month, latest_date.day, hh, mm, 0, tzinfo=TW_TZ)
+            mis_ts = max(session_start, min(session_end, int(mis_dt.timestamp())))
+            last_ts = max(bars_by_ts.keys())
+            if mis_ts > last_ts:
+                last_close = bars_by_ts[last_ts]["close"]
+                bars_by_ts[mis_ts] = {
+                    "open": last_close,
+                    "high": max(last_close, mis_price),
+                    "low": min(last_close, mis_price),
+                    "close": mis_price,
+                    "vol_raw": 0,
+                }
+            elif mis_ts == last_ts:
+                cur = bars_by_ts[last_ts]
+                cur["close"] = mis_price
+                cur["high"] = max(cur["high"], mis_price)
+                cur["low"] = min(cur["low"], mis_price)
+
+    sorted_ts = sorted(bars_by_ts.keys())
+    if not sorted_ts:
+        raise HTTPException(status_code=404, detail=f"找不到 {sym} 盤中時段 (09:00–13:30) 資料")
+
+    close_series = pd.Series([bars_by_ts[t]["close"] for t in sorted_ts], index=sorted_ts, dtype="float64")
+    ma5_s = close_series.rolling(window=5).mean()
+    ma20_s = close_series.rolling(window=20).mean()
+    ma60_s = close_series.rolling(window=60).mean()
+    bb_std = close_series.rolling(window=20).std()
+    bb_u_s = ma20_s + 2 * bb_std
+    bb_l_s = ma20_s - 2 * bb_std
+    rsi14_s = _compute_rsi(close_series, 14)
+    ema12 = close_series.ewm(span=12, adjust=False).mean()
+    ema26 = close_series.ewm(span=26, adjust=False).mean()
+    macd_dif_s = ema12 - ema26
+    macd_dea_s = macd_dif_s.ewm(span=9, adjust=False).mean()
+    macd_hist_s = macd_dif_s - macd_dea_s
+
+    candles: list[dict[str, Any]] = []
+    volumes: list[dict[str, Any]] = []
+    vwap: list[dict[str, Any]] = []
+    ma5: list[dict[str, Any]] = []
+    ma20: list[dict[str, Any]] = []
+    ma60: list[dict[str, Any]] = []
+    bb_upper: list[dict[str, Any]] = []
+    bb_lower: list[dict[str, Any]] = []
+    rsi14: list[dict[str, Any]] = []
+    macd_dif: list[dict[str, Any]] = []
+    macd_dea: list[dict[str, Any]] = []
+    macd_hist: list[dict[str, Any]] = []
+
+    cum_pv = 0.0
+    cum_vol = 0.0
+    prev_bar_close = prev_close
+
+    for ts in sorted_ts:
+        b = bars_by_ts[ts]
+        o, h, l, c, v_raw = b["open"], b["high"], b["low"], b["close"], b["vol_raw"]
+        candles.append(
+            {"time": ts, "open": round(o, 2), "high": round(h, 2), "low": round(l, 2), "close": round(c, 2)}
+        )
+        bar_is_up = (c >= prev_bar_close) if prev_bar_close is not None else (c >= o)
+        prev_bar_close = c
+        volumes.append(
+            {"time": ts, "value": v_raw if is_index else round(v_raw / 1000), "isUp": bar_is_up}
+        )
+
+        if v_raw > 0:
+            typical = (h + l + c) / 3.0
+            cum_pv += typical * v_raw
+            cum_vol += v_raw
+        if cum_vol > 0:
+            vwap.append({"time": ts, "value": round(cum_pv / cum_vol, 2)})
+
+        for series, target in (
+            (ma5_s, ma5),
+            (ma20_s, ma20),
+            (ma60_s, ma60),
+            (bb_u_s, bb_upper),
+            (bb_l_s, bb_lower),
+            (rsi14_s, rsi14),
+            (macd_dif_s, macd_dif),
+            (macd_dea_s, macd_dea),
+            (macd_hist_s, macd_hist),
+        ):
+            val = _safe_float(series.loc[ts])
+            if val is not None:
+                target.append({"time": ts, "value": round(val, 2)})
+
+    payload = {
+        "symbol": sym,
+        "range": "1d",
+        "isIntraday": True,
+        "sessionDate": session_date,
+        "sessionStart": session_start,
+        "sessionEnd": session_end,
+        "previousClose": round(prev_close, 2) if prev_close is not None else None,
+        "candles": candles,
+        "volumes": volumes,
+        "vwap": vwap,
+        "ma5": ma5,
+        "ma20": ma20,
+        "ma60": ma60,
+        "bbUpper": bb_upper,
+        "bbLower": bb_lower,
+        "rsi14": rsi14,
+        "macdDif": macd_dif,
+        "macdDea": macd_dea,
+        "macdHist": macd_hist,
+    }
+    _set_cache(cache_key, payload)
+    return payload
+
+
+@app.get("/api/history/{symbol}")
+def get_history(
+    symbol: str,
+    range: str = Query("3mo", pattern="^(1d|1mo|3mo|6mo|1y|2y)$"),
+) -> dict[str, Any]:
+    sym = symbol.strip().upper()
+    if range == "1d":
+        return _build_intraday_history(sym)
+
+    initial_bars = RANGE_INITIAL_BARS.get(range, 66)
+    base_cache_key = f"tw_daily_5y:{sym}"
+    base = _get_cache(base_cache_key, HISTORY_TTL)
+    if base is not None:
+        return {**base, "range": range, "initialBars": initial_bars}
+
+    # Fetch up to 5 years of daily history so zooming out / panning left reveals older bars seamlessly
+    df = yf.Ticker(sym).history(period="5y", interval="1d", auto_adjust=False)
+    if (df is None or df.empty) and sym.endswith(".TW"):
+        alt = f"{sym[:-3]}.TWO"
+        df = yf.Ticker(alt).history(period="5y", interval="1d", auto_adjust=False)
 
     if df is None or df.empty:
         raise HTTPException(status_code=404, detail=f"找不到 {sym} 的歷史 K 線資料")
@@ -442,7 +762,7 @@ def get_history(
     df["MACD_DEA"] = df["MACD_DIF"].ewm(span=9, adjust=False).mean()
     df["MACD_HIST"] = df["MACD_DIF"] - df["MACD_DEA"]
 
-    df_view = df.tail(display_bars)
+    df_view = df
     is_index = sym.startswith("^")
 
     candles: list[dict[str, Any]] = []
@@ -485,11 +805,16 @@ def get_history(
             if val is not None:
                 target.append({"time": d, "value": round(val, 2)})
 
-    payload = {
+    base_payload = {
         "symbol": sym,
-        "range": range,
+        "isIntraday": False,
+        "sessionDate": None,
+        "sessionStart": None,
+        "sessionEnd": None,
+        "previousClose": None,
         "candles": candles,
         "volumes": volumes,
+        "vwap": [],
         "ma5": ma5,
         "ma20": ma20,
         "ma60": ma60,
@@ -500,8 +825,8 @@ def get_history(
         "macdDea": macd_dea,
         "macdHist": macd_hist,
     }
-    _set_cache(cache_key, payload)
-    return payload
+    _set_cache(base_cache_key, base_payload)
+    return {**base_payload, "range": range, "initialBars": initial_bars}
 
 
 def _load_tdcc_index() -> dict[str, list[dict[str, Any]]]:
@@ -703,6 +1028,515 @@ def get_chips(symbol: str) -> dict[str, Any]:
     }
     _set_cache(cache_key, payload)
     return payload
+
+
+def _parse_twse_num(val: Any) -> float | None:
+    if val is None:
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s or s in ("--", "-", "X", "除息", "除權"):
+        return None
+    return _safe_float(s)
+
+
+def _fetch_twse_day_bundle(date_str: str) -> tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None:
+    """Fetch both TWSE T86 (institutional) and MI_INDEX (daily OHLCV) for a single YYYYMMDD trading day."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        with httpx.Client(timeout=10.0, headers=headers) as client:
+            r_t86 = client.get(
+                "https://www.twse.com.tw/rwd/zh/fund/T86",
+                params={"response": "json", "date": date_str, "selectType": "ALLBUT0999"},
+            )
+            if r_t86.status_code != 200:
+                return None
+            d_t86 = r_t86.json()
+            if d_t86.get("stat") != "OK" or not d_t86.get("data"):
+                return None
+
+            r_mi = client.get(
+                "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+                params={"response": "json", "date": date_str, "type": "ALLBUT0999"},
+            )
+            if r_mi.status_code != 200:
+                return None
+            d_mi = r_mi.json()
+            if d_mi.get("stat") != "OK":
+                return None
+
+            mi_rows: list[list[Any]] = []
+            for tbl in d_mi.get("tables", []):
+                title = str(tbl.get("title", ""))
+                fields = tbl.get("fields", [])
+                if "每日收盤行情" in title and "收盤價" in fields:
+                    mi_rows = tbl.get("data", [])
+                    break
+            if not mi_rows:
+                return None
+
+            t86_map: dict[str, dict[str, Any]] = {}
+            for row in d_t86.get("data", []):
+                if len(row) < 19:
+                    continue
+                code = str(row[0]).strip()
+                if not code:
+                    continue
+                f1 = _parse_twse_num(row[4]) or 0.0
+                f2 = _parse_twse_num(row[7]) or 0.0
+                trust = _parse_twse_num(row[10]) or 0.0
+                dealer = _parse_twse_num(row[11]) or 0.0
+                total = _parse_twse_num(row[18]) or 0.0
+                t86_map[code] = {
+                    "name": str(row[1]).strip(),
+                    "foreign": round((f1 + f2) / 1000.0),
+                    "trust": round(trust / 1000.0),
+                    "dealer": round(dealer / 1000.0),
+                    "total": round(total / 1000.0),
+                }
+
+            mi_map: dict[str, dict[str, Any]] = {}
+            for row in mi_rows:
+                if len(row) < 11:
+                    continue
+                code = str(row[0]).strip()
+                if not code:
+                    continue
+                vol_shares = _parse_twse_num(row[2]) or 0.0
+                trade_value_ntd = _parse_twse_num(row[4]) or 0.0
+                close_p = _parse_twse_num(row[8])
+                sign_raw = str(row[9])
+                diff_abs = _parse_twse_num(row[10]) or 0.0
+                if "-" in sign_raw:
+                    signed_change = -diff_abs
+                elif "+" in sign_raw:
+                    signed_change = diff_abs
+                else:
+                    signed_change = 0.0
+
+                change_pct = None
+                if close_p is not None:
+                    prev_c = close_p - signed_change
+                    if prev_c > 0:
+                        change_pct = round((signed_change / prev_c) * 100.0, 2)
+
+                mi_map[code] = {
+                    "name": str(row[1]).strip(),
+                    "volume": round(vol_shares / 1000.0),  # lots (張)
+                    "tradeValue": round(trade_value_ntd / 1e8, 2),  # 億元
+                    "close": round(close_p, 2) if close_p is not None else None,
+                    "change": round(signed_change, 2),
+                    "changePercent": change_pct,
+                }
+
+            formatted = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
+            return formatted, t86_map, mi_map
+    except Exception:
+        return None
+
+
+def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
+    """Fetch last 6 TWSE trading days and compute full-market institutional streaks & volume spikes."""
+    if not force_refresh:
+        cached = _get_cache("tw_screener_universe", SCREENER_TTL)
+        if cached is not None:
+            return cached
+
+    today = datetime.now(TW_TZ).date()
+    candidates: list[str] = []
+    cur = today
+    while len(candidates) < 12:
+        if cur.weekday() < 5:
+            candidates.append(cur.strftime("%Y%m%d"))
+        cur -= timedelta(days=1)
+
+    valid_days: list[tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for res in pool.map(_fetch_twse_day_bundle, candidates[:8]):
+            if res is not None:
+                valid_days.append(res)
+        if len(valid_days) < 6:
+            for res in pool.map(_fetch_twse_day_bundle, candidates[8:]):
+                if res is not None:
+                    valid_days.append(res)
+
+    valid_days.sort(key=lambda x: x[0], reverse=True)
+    valid_days = valid_days[:6]
+
+    if not valid_days:
+        raise HTTPException(status_code=503, detail="目前無法取得證交所全市場法人與價量資料，請稍後再試")
+
+    trading_dates = [d[0] for d in valid_days]
+    as_of_date = trading_dates[0]
+    latest_t86 = valid_days[0][1]
+    latest_mi = valid_days[0][2]
+
+    items: list[dict[str, Any]] = []
+    for code, mi in latest_mi.items():
+        if mi["close"] is None:
+            continue
+        symbol = f"{code}.TW"
+        name = TW_STOCK_NAMES.get(symbol) or mi["name"] or code
+        is_etf = code.startswith("00")
+
+        vol_today = mi["volume"]
+        prior_vols = [day_mi[code]["volume"] for _, _, day_mi in valid_days[1:] if code in day_mi]
+        avg_vol_5 = round(sum(prior_vols) / len(prior_vols)) if prior_vols else 0
+        vol_ratio = round(vol_today / avg_vol_5, 2) if avg_vol_5 > 0 else 0.0
+
+        def _calc_streak(field: str) -> int:
+            streak = 0
+            for _, day_t86, _ in valid_days:
+                rec = day_t86.get(code)
+                if rec and rec[field] > 0:
+                    streak += 1
+                else:
+                    break
+            return streak
+
+        foreign_streak = _calc_streak("foreign")
+        trust_streak = _calc_streak("trust")
+        total_streak = _calc_streak("total")
+
+        days_for_sum = valid_days[:5]
+        foreign_5d = sum((d[1].get(code) or {}).get("foreign", 0) for d in days_for_sum)
+        trust_5d = sum((d[1].get(code) or {}).get("trust", 0) for d in days_for_sum)
+        dealer_5d = sum((d[1].get(code) or {}).get("dealer", 0) for d in days_for_sum)
+        total_5d = sum((d[1].get(code) or {}).get("total", 0) for d in days_for_sum)
+
+        today_inst = latest_t86.get(code) or {"foreign": 0, "trust": 0, "dealer": 0, "total": 0}
+
+        items.append(
+            {
+                "symbol": symbol,
+                "code": code,
+                "name": name,
+                "exchange": "上市",
+                "isEtf": is_etf,
+                "price": mi["close"],
+                "change": mi["change"],
+                "changePercent": mi["changePercent"],
+                "volume": vol_today,
+                "tradeValue": mi["tradeValue"],
+                "avgVolume5d": avg_vol_5,
+                "volumeRatio": vol_ratio,
+                "foreignToday": today_inst["foreign"],
+                "trustToday": today_inst["trust"],
+                "dealerToday": today_inst["dealer"],
+                "totalToday": today_inst["total"],
+                "foreign5d": foreign_5d,
+                "trust5d": trust_5d,
+                "dealer5d": dealer_5d,
+                "total5d": total_5d,
+                "foreignStreak": foreign_streak,
+                "trustStreak": trust_streak,
+                "totalStreak": total_streak,
+            }
+        )
+
+    universe = {
+        "asOfDate": as_of_date,
+        "tradingDays": trading_dates,
+        "totalScanned": len(items),
+        "items": items,
+    }
+    _set_cache("tw_screener_universe", universe)
+    return universe
+
+
+@app.get("/api/screener")
+def get_screener(
+    strategy: str = Query("institutional", pattern="^(institutional|volume|co_buy|resonance|turnover)$"),
+    investor: str = Query("total", pattern="^(total|foreign|trust)$"),
+    min_streak: int = Query(3, ge=1, le=6),
+    min_vol_ratio: float = Query(2.0, ge=1.2, le=10.0),
+    min_volume: int = Query(1000, ge=0, le=50000),
+    exclude_etf: bool = Query(True),
+    limit: int = Query(60, ge=10, le=150),
+    refresh: bool = Query(False),
+) -> dict[str, Any]:
+    universe = _load_screener_universe(force_refresh=refresh)
+    base_items: list[dict[str, Any]] = [
+        it
+        for it in universe["items"]
+        if (not exclude_etf or not it["isEtf"]) and it["volume"] >= min_volume
+    ]
+
+    streak_field = f"{investor}Streak"
+    sum_field = f"{investor}5d"
+
+    inst_matches = [it for it in base_items if it[streak_field] >= min_streak]
+    vol_matches = [it for it in base_items if it["volumeRatio"] >= min_vol_ratio]
+    co_buy_matches = [it for it in base_items if it["foreignToday"] > 0 and it["trustToday"] > 0]
+    resonance_matches = [
+        it
+        for it in base_items
+        if it["volumeRatio"] >= max(1.5, min_vol_ratio - 0.2) and it["totalToday"] > 0
+    ]
+    turnover_matches = [it for it in base_items if it["tradeValue"] > 0]
+
+    if strategy == "institutional":
+        filtered = sorted(inst_matches, key=lambda x: (x[streak_field], x[sum_field]), reverse=True)
+    elif strategy == "volume":
+        filtered = sorted(vol_matches, key=lambda x: (x["volumeRatio"], x["volume"]), reverse=True)
+    elif strategy == "co_buy":
+        filtered = sorted(
+            co_buy_matches,
+            key=lambda x: (x["foreignToday"] + x["trustToday"], x["total5d"]),
+            reverse=True,
+        )
+    elif strategy == "turnover":
+        filtered = sorted(turnover_matches, key=lambda x: x["tradeValue"], reverse=True)
+    else:
+        filtered = sorted(
+            resonance_matches,
+            key=lambda x: (x["volumeRatio"], x["totalToday"]),
+            reverse=True,
+        )
+
+    return {
+        "asOfDate": universe["asOfDate"],
+        "tradingDays": universe["tradingDays"],
+        "totalScanned": universe["totalScanned"],
+        "strategy": strategy,
+        "counts": {
+            "institutional": len(inst_matches),
+            "volume": len(vol_matches),
+            "co_buy": len(co_buy_matches),
+            "resonance": len(resonance_matches),
+            "turnover": min(len(turnover_matches), limit),
+        },
+        "results": filtered[:limit],
+    }
+
+
+def _tw_market_status() -> tuple[bool, str]:
+    now = datetime.now(TW_TZ)
+    if now.weekday() >= 5:
+        return False, "假日休市"
+    mins = now.hour * 60 + now.minute
+    if 8 * 60 + 30 <= mins < 9 * 60:
+        return True, "盤前試撮"
+    if 9 * 60 <= mins <= 13 * 60 + 35:
+        return True, "盤中即時"
+    return False, "已收盤"
+
+
+def _fetch_twse_mis_listed_codes(codes: list[str]) -> dict[str, dict[str, Any]]:
+    """Gentle batched TWSE MIS fetch for known TWSE-listed codes only (40 per request, 0.35s spacing)."""
+    if not codes:
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    url = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+    try:
+        with httpx.Client(timeout=6.0, verify=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            for i in range(0, len(codes), 40):
+                if i > 0:
+                    time.sleep(0.35)
+                chunk = codes[i : i + 40]
+                ex_ch = "|".join(f"tse_{c}.tw" for c in chunk)
+                resp = client.get(url, params={"ex_ch": ex_ch, "json": "1", "delay": "0"})
+                if resp.status_code != 200:
+                    continue
+                for item in resp.json().get("msgArray", []):
+                    code = str(item.get("c", "")).strip()
+                    if not code:
+                        continue
+                    prev_close = _safe_float(item.get("y"))
+                    price = _safe_float(item.get("z"))
+                    bids = _parse_five_levels(item.get("b"), item.get("g"))
+                    asks = _parse_five_levels(item.get("a"), item.get("f"))
+                    if price is None:
+                        if bids:
+                            price = bids[0]["price"]
+                        elif asks:
+                            price = asks[0]["price"]
+                        else:
+                            price = prev_close
+                    if price is None:
+                        continue
+
+                    open_p = _safe_float(item.get("o"))
+                    high_p = _safe_float(item.get("h"))
+                    low_p = _safe_float(item.get("l"))
+                    vol_lots = _safe_int(item.get("v")) or 0
+                    up_limit = _safe_float(item.get("u"))
+                    down_limit = _safe_float(item.get("w"))
+
+                    change = None
+                    change_pct = None
+                    if prev_close is not None and prev_close != 0:
+                        change = round(price - prev_close, 2)
+                        change_pct = round(((price - prev_close) / prev_close) * 100.0, 2)
+
+                    raw_date = item.get("d", "")
+                    formatted_date = (
+                        f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 else None
+                    )
+                    result[code] = {
+                        "code": code,
+                        "name": TW_STOCK_NAMES.get(f"{code}.TW") or item.get("n") or code,
+                        "price": round(price, 2),
+                        "previousClose": round(prev_close, 2) if prev_close is not None else None,
+                        "open": round(open_p, 2) if open_p is not None else None,
+                        "dayHigh": round(high_p, 2) if high_p is not None else None,
+                        "dayLow": round(low_p, 2) if low_p is not None else None,
+                        "upLimit": round(up_limit, 2) if up_limit is not None else None,
+                        "downLimit": round(down_limit, 2) if down_limit is not None else None,
+                        "change": change,
+                        "changePercent": change_pct,
+                        "volume": vol_lots,
+                        "lastDate": formatted_date,
+                        "tradeTime": item.get("t") or None,
+                    }
+    except Exception:
+        pass
+    return result
+
+
+def _load_live_screener_pool(force_refresh: bool = False) -> dict[str, Any]:
+    global _last_live_screener_snapshot
+    if not force_refresh:
+        cached = _get_cache("tw_live_screener_pool", LIVE_SCREENER_TTL)
+        if cached is not None:
+            return cached
+
+    universe = _load_screener_universe(force_refresh=False)
+    sorted_by_val = sorted(universe["items"], key=lambda x: x["tradeValue"], reverse=True)
+    pool_meta = {it["code"]: it for it in sorted_by_val[:120]}
+    codes = list(pool_meta.keys())
+
+    mis_map = _fetch_twse_mis_listed_codes(codes)
+    is_open, status_label = _tw_market_status()
+
+    if not mis_map and _last_live_screener_snapshot is not None:
+        return _last_live_screener_snapshot
+
+    items: list[dict[str, Any]] = []
+    for code in codes:
+        meta = pool_meta[code]
+        live = mis_map.get(code)
+        if not live:
+            continue
+
+        price = live["price"]
+        vol_lots = live["volume"]
+        avg_vol_5 = meta["avgVolume5d"]
+
+        elapsed_mins = 270
+        t_str = live.get("tradeTime") or ""
+        parts = t_str.split(":")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            hh, mm = int(parts[0]), int(parts[1])
+            mins_since_open = (hh * 60 + mm) - (9 * 60)
+            if 0 < mins_since_open < 270:
+                elapsed_mins = max(5, mins_since_open)
+            elif mins_since_open <= 0:
+                elapsed_mins = 5
+
+        est_vol = round(vol_lots * (270.0 / elapsed_mins)) if vol_lots > 0 else 0
+        est_vol_ratio = round(est_vol / avg_vol_5, 2) if avg_vol_5 > 0 else 0.0
+        est_trade_val = round((price * vol_lots * 1000.0) / 1e8, 2)
+
+        up_limit = live.get("upLimit")
+        change_pct = live.get("changePercent")
+        is_limit_up = bool(
+            (up_limit is not None and price >= up_limit)
+            or (change_pct is not None and change_pct >= 9.5)
+        )
+        day_high = live.get("dayHigh")
+        near_high_pct = (
+            round(((day_high - price) / day_high) * 100.0, 2)
+            if day_high is not None and day_high > 0
+            else None
+        )
+
+        items.append(
+            {
+                "symbol": f"{code}.TW",
+                "code": code,
+                "name": live["name"],
+                "exchange": "上市",
+                "isEtf": meta["isEtf"],
+                "price": price,
+                "previousClose": live["previousClose"],
+                "open": live["open"],
+                "dayHigh": day_high,
+                "dayLow": live["dayLow"],
+                "change": live["change"],
+                "changePercent": change_pct,
+                "volume": vol_lots,
+                "estVolume": est_vol,
+                "avgVolume5d": avg_vol_5,
+                "estVolumeRatio": est_vol_ratio,
+                "estTradeValue": est_trade_val,
+                "isLimitUp": is_limit_up,
+                "nearHighPct": near_high_pct,
+                "lastDate": live["lastDate"],
+                "tradeTime": live["tradeTime"],
+            }
+        )
+
+    payload = {
+        "isMarketOpen": is_open,
+        "marketStatus": status_label,
+        "poolSize": len(codes),
+        "updatedAt": int(time.time() * 1000),
+        "items": items,
+    }
+    _set_cache("tw_live_screener_pool", payload)
+    _last_live_screener_snapshot = payload
+    return payload
+
+
+@app.get("/api/live-screener")
+def get_live_screener(
+    strategy: str = Query("gainers", pattern="^(gainers|turnover|est_volume|near_high)$"),
+    min_volume: int = Query(500, ge=0, le=50000),
+    exclude_etf: bool = Query(True),
+    limit: int = Query(60, ge=10, le=120),
+    refresh: bool = Query(False),
+) -> dict[str, Any]:
+    pool = _load_live_screener_pool(force_refresh=refresh)
+    base_items: list[dict[str, Any]] = [
+        it
+        for it in pool["items"]
+        if (not exclude_etf or not it["isEtf"]) and it["volume"] >= min_volume
+    ]
+
+    gainers = [it for it in base_items if (it["changePercent"] or 0) > 0]
+    turnover = [it for it in base_items if it["estTradeValue"] > 0]
+    est_vol = [it for it in base_items if it["estVolumeRatio"] >= 1.5]
+    near_high = [
+        it
+        for it in base_items
+        if (it["changePercent"] or 0) >= 1.0
+        and it["nearHighPct"] is not None
+        and it["nearHighPct"] <= 1.2
+    ]
+
+    if strategy == "gainers":
+        filtered = sorted(gainers, key=lambda x: (x["changePercent"] or -999, x["estTradeValue"]), reverse=True)
+    elif strategy == "turnover":
+        filtered = sorted(turnover, key=lambda x: x["estTradeValue"], reverse=True)
+    elif strategy == "est_volume":
+        filtered = sorted(est_vol, key=lambda x: (x["estVolumeRatio"], x["volume"]), reverse=True)
+    else:
+        filtered = sorted(near_high, key=lambda x: (x["changePercent"] or -999, x["estVolumeRatio"]), reverse=True)
+
+    return {
+        "isMarketOpen": pool["isMarketOpen"],
+        "marketStatus": pool["marketStatus"],
+        "poolSize": pool["poolSize"],
+        "updatedAt": pool["updatedAt"],
+        "strategy": strategy,
+        "counts": {
+            "gainers": len(gainers),
+            "turnover": min(len(turnover), limit),
+            "est_volume": len(est_vol),
+            "near_high": len(near_high),
+        },
+        "results": filtered[:limit],
+    }
 
 
 @app.get("/api/search")

@@ -1,6 +1,41 @@
-import type { SearchResult, StockChips, StockHistory, StockQuote, TimeRange } from './types'
+import type {
+  LiveScreenerResponse,
+  LiveScreenerStrategy,
+  ScreenerInvestor,
+  ScreenerResponse,
+  ScreenerStrategy,
+  SearchResult,
+  StockChips,
+  StockHistory,
+  StockQuote,
+  TimeRange,
+  WatchlistGroup,
+} from './types'
 
 const API_BASE = ''
+
+export async function fetchWatchlist(): Promise<{
+  groups: WatchlistGroup[]
+  exists: boolean
+  storage: string
+}> {
+  const res = await fetch(`${API_BASE}/api/watchlist`)
+  if (!res.ok) throw new Error('無法載入自選股清單')
+  return res.json()
+}
+
+export async function saveWatchlist(groups: WatchlistGroup[]): Promise<{
+  groups: WatchlistGroup[]
+  storage: string
+}> {
+  const res = await fetch(`${API_BASE}/api/watchlist`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ groups }),
+  })
+  if (!res.ok) throw new Error('無法儲存自選股清單')
+  return res.json()
+}
 
 export async function fetchMarketIndices(): Promise<{ indices: StockQuote[]; updatedAt: number }> {
   const res = await fetch(`${API_BASE}/api/market-indices`)
@@ -35,4 +70,50 @@ export async function searchStocks(query: string): Promise<SearchResult[]> {
   if (!res.ok) return []
   const data = await res.json()
   return data.results ?? []
+}
+
+export async function fetchScreener(options: {
+  strategy: ScreenerStrategy
+  investor: ScreenerInvestor
+  minStreak: number
+  minVolRatio: number
+  minVolume: number
+  excludeEtf: boolean
+  refresh?: boolean
+}): Promise<ScreenerResponse> {
+  const params = new URLSearchParams({
+    strategy: options.strategy,
+    investor: options.investor,
+    min_streak: String(options.minStreak),
+    min_vol_ratio: String(options.minVolRatio),
+    min_volume: String(options.minVolume),
+    exclude_etf: String(options.excludeEtf),
+    refresh: String(Boolean(options.refresh)),
+  })
+  const res = await fetch(`${API_BASE}/api/screener?${params.toString()}`)
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.detail || '無法載入盤後選股資料')
+  }
+  return res.json()
+}
+
+export async function fetchLiveScreener(options: {
+  strategy: LiveScreenerStrategy
+  minVolume: number
+  excludeEtf: boolean
+  refresh?: boolean
+}): Promise<LiveScreenerResponse> {
+  const params = new URLSearchParams({
+    strategy: options.strategy,
+    min_volume: String(options.minVolume),
+    exclude_etf: String(options.excludeEtf),
+    refresh: String(Boolean(options.refresh)),
+  })
+  const res = await fetch(`${API_BASE}/api/live-screener?${params.toString()}`)
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.detail || '無法載入即時選股資料')
+  }
+  return res.json()
 }

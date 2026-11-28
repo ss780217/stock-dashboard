@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowLeft, ArrowUpDown, BarChart3, Layers, RefreshCw } from 'lucide-react'
-import { fetchChips, fetchHistory, fetchMarketIndices, fetchQuotes } from './api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, ArrowUpDown, BarChart3, Layers, Radio, RefreshCw, Sparkles } from 'lucide-react'
+import {
+  fetchChips,
+  fetchHistory,
+  fetchMarketIndices,
+  fetchQuotes,
+  fetchWatchlist,
+  saveWatchlist,
+} from './api'
 import { ChipsPanel } from './components/ChipsPanel'
+import { LiveScreenerPanel } from './components/LiveScreenerPanel'
 import { MarketIndices } from './components/MarketIndices'
+import { ScreenerPanel } from './components/ScreenerPanel'
 import { SearchBar } from './components/SearchBar'
 import { StockChart } from './components/StockChart'
 import { Watchlist } from './components/Watchlist'
@@ -71,8 +80,8 @@ export default function App() {
   const [quotesMap, setQuotesMap] = useState<Record<string, StockQuote>>({})
   const [quotesLoading, setQuotesLoading] = useState(true)
 
+  const [activePage, setActivePage] = useState<'dashboard' | 'live' | 'screener'>('dashboard')
   const [selectedSymbol, setSelectedSymbol] = useState<string>('2330.TW')
-  const [mobileShowDetail, setMobileShowDetail] = useState(false)
   const [detailTab, setDetailTab] = useState<'chart' | 'chips'>('chart')
 
   const [range, setRange] = useState<TimeRange>('3mo')
@@ -88,10 +97,40 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false)
 
   const colors = getTrendColors(colorMode)
+  const watchlistHydratedRef = useRef(false)
 
-  // Save preferences
+  // Hydrate shared watchlist from backend on initial mount (migrating localStorage if server has no file yet)
+  useEffect(() => {
+    let cancelled = false
+    fetchWatchlist()
+      .then((res) => {
+        if (cancelled) return
+        if (res.exists && Array.isArray(res.groups) && res.groups.length > 0) {
+          setGroups(res.groups)
+          localStorage.setItem(STORAGE_GROUPS_KEY, JSON.stringify(res.groups))
+        } else {
+          const localGroups = loadGroups()
+          saveWatchlist(localGroups).catch(() => {})
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          watchlistHydratedRef.current = true
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Save preferences locally + sync watchlist to backend shared storage
   useEffect(() => {
     localStorage.setItem(STORAGE_GROUPS_KEY, JSON.stringify(groups))
+    if (!watchlistHydratedRef.current) return
+    saveWatchlist(groups).catch((err) => {
+      console.error('Failed to save watchlist to server:', err)
+    })
   }, [groups])
 
   useEffect(() => {
@@ -158,35 +197,58 @@ export default function App() {
     loadMarketData(allSymbols)
   }, [allSymbols, loadMarketData])
 
-  // Real-time auto refresh every 15 seconds
+  // Real-time auto refresh every 15 seconds (paused while on Live/Post-market Screener to avoid competing TWSE requests)
   useEffect(() => {
+    if (activePage !== 'dashboard') return
     const id = setInterval(() => {
       loadMarketData(allSymbols)
     }, 15_000)
     return () => clearInterval(id)
-  }, [allSymbols, loadMarketData])
+  }, [activePage, allSymbols, loadMarketData])
 
-  // Fetch history when selectedSymbol or range changes
+  // Fetch history when selectedSymbol or range changes (and auto-refresh silently in 1D mode)
   useEffect(() => {
     if (!selectedSymbol) return
     let cancelled = false
-    setHistoryLoading(true)
-    setHistoryError(null)
-    fetchHistory(selectedSymbol, range)
-      .then((d) => {
-        if (!cancelled) setHistory(d)
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setHistory(null)
-          setHistoryError(e instanceof Error ? e.message : '載入失敗')
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setHistoryLoading(false)
-      })
+
+    const loadHistory = (showLoading: boolean) => {
+      if (showLoading) {
+        setHistoryLoading(true)
+        setHistoryError(null)
+      }
+      fetchHistory(selectedSymbol, range)
+        .then((d) => {
+          if (!cancelled) {
+            setHistory(d)
+            setHistoryError(null)
+          }
+        })
+        .catch((e) => {
+          if (!cancelled && showLoading) {
+            setHistory(null)
+            setHistoryError(e instanceof Error ? e.message : '載入失敗')
+          }
+        })
+        .finally(() => {
+          if (!cancelled && showLoading) setHistoryLoading(false)
+        })
+    }
+
+    loadHistory(true)
+
+    if (range !== '1d') {
+      return () => {
+        cancelled = true
+      }
+    }
+
+    const id = setInterval(() => {
+      loadHistory(false)
+    }, 15_000)
+
     return () => {
       cancelled = true
+      clearInterval(id)
     }
   }, [selectedSymbol, range])
 
@@ -216,10 +278,24 @@ export default function App() {
 
   const handleSelectStock = (q: StockQuote) => {
     setSelectedSymbol(q.symbol)
-    setMobileShowDetail(true)
   }
 
-  const handleAddSymbol = (symbol: string) => {
+  const handleSelectFromScreener = (symbol: string) => {
+    const upper = symbol.toUpperCase()
+    setSelectedSymbol(upper)
+    setActivePage('dashboard')
+    if (!quotesMap[upper]) {
+      fetchQuotes([upper])
+        .then((res) => {
+          if (res.quotes[0]) {
+            setQuotesMap((prev) => ({ ...prev, [upper]: res.quotes[0] }))
+          }
+        })
+        .catch(() => {})
+    }
+  }
+
+  const handleAddSymbol = (symbol: string, switchToDashboard = true) => {
     const upper = symbol.toUpperCase()
     const targetId = activeGroupId === 'ALL' ? groups[0]?.id : activeGroupId
     setGroups((prev) =>
@@ -229,8 +305,10 @@ export default function App() {
         return { ...g, symbols: [upper, ...g.symbols] }
       })
     )
-    setSelectedSymbol(upper)
-    setMobileShowDetail(true)
+    if (switchToDashboard) {
+      setSelectedSymbol(upper)
+      setActivePage('dashboard')
+    }
   }
 
   const handleRemoveSymbol = (symbol: string) => {
@@ -251,6 +329,55 @@ export default function App() {
   const handleDeleteGroup = (id: string) => {
     setGroups((prev) => prev.filter((g) => g.id !== id))
     setActiveGroupId('ALL')
+  }
+
+  const handleReorderStock = (fromSymbol: string, toSymbol: string) => {
+    if (!fromSymbol || !toSymbol || fromSymbol === toSymbol) return
+    setGroups((prev) => {
+      if (activeGroupId !== 'ALL') {
+        return prev.map((g) => {
+          if (g.id !== activeGroupId) return g
+          const list = [...g.symbols]
+          const fromIdx = list.indexOf(fromSymbol)
+          const toIdx = list.indexOf(toSymbol)
+          if (fromIdx === -1 || toIdx === -1) return g
+          list.splice(fromIdx, 1)
+          list.splice(toIdx, 0, fromSymbol)
+          return { ...g, symbols: list }
+        })
+      }
+
+      // In ALL view: find target group & reorder (or move across groups to match visual order)
+      const targetGroupIdx = prev.findIndex((g) => g.symbols.includes(toSymbol))
+      if (targetGroupIdx === -1) return prev
+      const sourceGroupIdx = prev.findIndex((g) => g.symbols.includes(fromSymbol))
+      if (sourceGroupIdx === -1) return prev
+
+      if (sourceGroupIdx === targetGroupIdx) {
+        return prev.map((g, idx) => {
+          if (idx !== targetGroupIdx) return g
+          const list = [...g.symbols]
+          const fromIdx = list.indexOf(fromSymbol)
+          const toIdx = list.indexOf(toSymbol)
+          list.splice(fromIdx, 1)
+          list.splice(toIdx, 0, fromSymbol)
+          return { ...g, symbols: list }
+        })
+      }
+
+      return prev.map((g, idx) => {
+        if (idx === sourceGroupIdx) {
+          return { ...g, symbols: g.symbols.filter((s) => s !== fromSymbol) }
+        }
+        if (idx === targetGroupIdx) {
+          const list = g.symbols.filter((s) => s !== fromSymbol)
+          const toIdx = list.indexOf(toSymbol)
+          list.splice(toIdx === -1 ? list.length : toIdx, 0, fromSymbol)
+          return { ...g, symbols: list }
+        }
+        return g
+      })
+    })
   }
 
   const isUp = (selectedQuote?.change ?? 0) > 0
@@ -274,6 +401,46 @@ export default function App() {
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 TWSE 即時連線
               </span>
+
+              {/* Primary Page Navigation: 看盤 / 即時選股 / 盤後選股 */}
+              <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936]">
+                <button
+                  type="button"
+                  onClick={() => setActivePage('dashboard')}
+                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    activePage === 'dashboard'
+                      ? 'bg-sky-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  看盤
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivePage('live')}
+                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    activePage === 'live'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  即時選股
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivePage('screener')}
+                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    activePage === 'screener'
+                      ? 'bg-sky-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  盤後選股
+                </button>
+              </nav>
             </div>
 
             {/* Mobile compact actions */}
@@ -335,21 +502,37 @@ export default function App() {
       </header>
 
       <main className="max-w-[1440px] mx-auto px-3 sm:px-5 pt-3 space-y-3">
-        {/* Indices Strip (hidden on mobile when viewing full-screen detail) */}
-        <section className={mobileShowDetail ? 'hidden lg:block' : 'block'}>
-          <MarketIndices
-            indices={indices}
-            loading={indicesLoading}
+        {activePage === 'live' ? (
+          <LiveScreenerPanel
             colorMode={colorMode}
-            selectedSymbol={selectedSymbol}
-            onSelect={handleSelectStock}
+            existingSymbols={allSymbols}
+            onSelectSymbol={handleSelectFromScreener}
+            onAddToWatchlist={(sym) => handleAddSymbol(sym, false)}
           />
-        </section>
+        ) : activePage === 'screener' ? (
+          <ScreenerPanel
+            colorMode={colorMode}
+            existingSymbols={allSymbols}
+            onSelectSymbol={handleSelectFromScreener}
+            onAddToWatchlist={(sym) => handleAddSymbol(sym, false)}
+          />
+        ) : (
+          <>
+            {/* Indices Strip */}
+            <section>
+              <MarketIndices
+                indices={indices}
+                loading={indicesLoading}
+                colorMode={colorMode}
+                selectedSymbol={selectedSymbol}
+                onSelect={handleSelectStock}
+              />
+            </section>
 
-        {/* Main Workspace: Mobile switches between List & Full-Screen Detail; Desktop shows both */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-          {/* Left: High-Density Watchlist */}
-          <div className={`lg:col-span-5 ${mobileShowDetail ? 'hidden lg:block' : 'block'}`}>
+            {/* Main Workspace: Narrow (<1024px) stacks Top (Watchlist) + Bottom (Detail); Wide (>=1024px) places them Left + Right */}
+            <section className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+          {/* Top (narrow) / Left (wide): High-Density Watchlist */}
+          <div className="lg:col-span-5">
             <Watchlist
               groups={groups}
               activeGroupId={activeGroupId}
@@ -361,23 +544,14 @@ export default function App() {
               selectedSymbol={selectedSymbol}
               onSelectStock={handleSelectStock}
               onRemoveStock={handleRemoveSymbol}
+              onReorderStock={handleReorderStock}
               colorMode={colorMode}
             />
           </div>
 
-          {/* Right: Stock Detail (Chart + Technicals + Chips) */}
-          <div className={`lg:col-span-7 ${mobileShowDetail ? 'block' : 'hidden lg:block'}`}>
+          {/* Bottom (narrow) / Right (wide): Stock Detail (Chart + Technicals + Chips) */}
+          <div className="lg:col-span-7">
             <div className="rounded-lg bg-[#131722] border border-[#232936] p-3.5 sm:p-4 space-y-3">
-              {/* Mobile Back Button */}
-              <button
-                type="button"
-                onClick={() => setMobileShowDetail(false)}
-                className="lg:hidden flex items-center gap-1.5 text-xs font-medium text-sky-400 hover:text-sky-300 pb-1"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                返回自選股列表
-              </button>
-
               {/* Selected Stock Header */}
               {selectedQuote && (
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 pb-3 border-b border-[#232936]">
@@ -482,6 +656,8 @@ export default function App() {
             </div>
           </div>
         </section>
+          </>
+        )}
       </main>
     </div>
   )

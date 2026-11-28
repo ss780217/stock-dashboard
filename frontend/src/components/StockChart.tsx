@@ -5,10 +5,11 @@ import {
   LineStyle,
   createChart,
   type IChartApi,
+  type Time,
 } from 'lightweight-charts'
 import { CandlestickChart, LineChart, Loader2 } from 'lucide-react'
 import type { ChartType, ColorMode, StockHistory, StockQuote, SubIndicator, TimeRange } from '../types'
-import { formatLots, formatPrice, getTrendColors } from '../utils/format'
+import { formatLots, formatPrice, formatSigned, getTrendColors } from '../utils/format'
 
 interface StockChartProps {
   quote: StockQuote | null
@@ -21,12 +22,27 @@ interface StockChartProps {
 }
 
 const RANGES: { key: TimeRange; label: string }[] = [
+  { key: '1d', label: '1D' },
   { key: '1mo', label: '1M' },
   { key: '3mo', label: '3M' },
   { key: '6mo', label: '6M' },
   { key: '1y', label: '1Y' },
   { key: '2y', label: '2Y' },
 ]
+
+const twClockFormatter = new Intl.DateTimeFormat('zh-TW', {
+  timeZone: 'Asia/Taipei',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+
+function formatTwClock(time: Time | string | number): string {
+  if (typeof time === 'number') {
+    return twClockFormatter.format(new Date(time * 1000))
+  }
+  return String(time)
+}
 
 export function StockChart({
   quote,
@@ -42,7 +58,12 @@ export function StockChart({
   const mainChartRef = useRef<IChartApi | null>(null)
   const subChartRef = useRef<IChartApi | null>(null)
 
+  const isIntradayRange = range === '1d'
+  const prevIsIntradayRef = useRef(isIntradayRange)
+
   const [chartType, setChartType] = useState<ChartType>('candlestick')
+  const [rangeResetTick, setRangeResetTick] = useState(0)
+  const [showVwap, setShowVwap] = useState(true)
   const [showMA5, setShowMA5] = useState(true)
   const [showMA20, setShowMA20] = useState(true)
   const [showMA60, setShowMA60] = useState(true)
@@ -50,14 +71,26 @@ export function StockChart({
   const [subIndicator, setSubIndicator] = useState<SubIndicator>('vol')
 
   const [hoverInfo, setHoverInfo] = useState<{
-    time: string
+    label: string
     open: number
     high: number
     low: number
     close: number
+    volume?: number
+    vwap?: number
   } | null>(null)
 
+  // Auto-switch to curve when entering 1D, and back to candlesticks when returning to daily ranges
+  useEffect(() => {
+    if (prevIsIntradayRef.current !== isIntradayRange) {
+      setChartType(isIntradayRange ? 'line' : 'candlestick')
+      prevIsIntradayRef.current = isIntradayRange
+    }
+  }, [isIntradayRange])
+
   const colors = getTrendColors(colorMode)
+  const isIntraday = Boolean(history?.isIntraday && history.range === '1d')
+  const refPrevClose = history?.previousClose ?? quote?.previousClose ?? null
 
   useEffect(() => {
     const mainEl = mainContainerRef.current
@@ -72,6 +105,8 @@ export function StockChart({
       subChartRef.current.remove()
       subChartRef.current = null
     }
+
+    const intraday = Boolean(history.isIntraday && history.range === '1d')
 
     const baseOpts = {
       layout: {
@@ -91,18 +126,47 @@ export function StockChart({
       rightPriceScale: {
         borderColor: 'rgba(42, 46, 57, 0.8)',
       },
+      handleScale: {
+        mouseWheel: false,
+        pinch: true,
+        axisPressedMouseMove: true,
+        axisDoubleClickReset: true,
+      },
+      handleScroll: {
+        mouseWheel: false,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: false,
+      },
+      localization: intraday
+        ? {
+            timeFormatter: (t: Time) => formatTwClock(t),
+          }
+        : undefined,
     }
 
     const mainChart = createChart(mainEl, {
       ...baseOpts,
-      timeScale: { borderColor: 'rgba(42, 46, 57, 0.8)', visible: false },
+      timeScale: {
+        borderColor: 'rgba(42, 46, 57, 0.8)',
+        visible: false,
+        fixLeftEdge: true,
+        fixRightEdge: true,
+      },
       width: mainEl.clientWidth,
       height: mainEl.clientHeight,
     })
 
     const subChart = createChart(subEl, {
       ...baseOpts,
-      timeScale: { borderColor: 'rgba(42, 46, 57, 0.8)', timeVisible: false },
+      timeScale: {
+        borderColor: 'rgba(42, 46, 57, 0.8)',
+        timeVisible: intraday,
+        secondsVisible: false,
+        fixLeftEdge: true,
+        fixRightEdge: true,
+        tickMarkFormatter: intraday ? (t: Time) => formatTwClock(t) : undefined,
+      },
       width: subEl.clientWidth,
       height: subEl.clientHeight,
     })
@@ -110,8 +174,23 @@ export function StockChart({
     mainChartRef.current = mainChart
     subChartRef.current = subChart
 
+    // Pad remaining minutes up to 13:30 with whitespace so 1D always frames the full 09:00-13:30 session
+    const whitespaceTail: { time: Time }[] = []
+    if (intraday && history.sessionEnd) {
+      const lastTs = Number(history.candles[history.candles.length - 1]?.time ?? 0)
+      if (lastTs > 0 && lastTs < history.sessionEnd) {
+        for (let ts = lastTs + 60; ts <= history.sessionEnd; ts += 60) {
+          whitespaceTail.push({ time: ts as Time })
+        }
+      }
+    }
+
     // --- Main Price Series ---
-    const candleMap = new Map(history.candles.map((c) => [c.time, c]))
+    const candleMap = new Map(history.candles.map((c) => [String(c.time), c]))
+    const volMap = new Map(history.volumes.map((v) => [String(v.time), v.value]))
+    const vwapMap = new Map((history.vwap ?? []).map((p) => [String(p.time), p.value]))
+
+    const baselinePrice = history.previousClose ?? quote?.previousClose ?? history.candles[0]?.open ?? null
 
     if (chartType === 'candlestick') {
       const s = mainChart.addCandlestickSeries({
@@ -122,10 +201,51 @@ export function StockChart({
         wickUpColor: colors.upHex,
         wickDownColor: colors.downHex,
       })
-      s.setData(history.candles)
+      s.setData([
+        ...history.candles.map((c) => ({ ...c, time: c.time as Time })),
+        ...whitespaceTail,
+      ])
+      if (intraday && baselinePrice !== null) {
+        s.createPriceLine({
+          price: baselinePrice,
+          color: 'rgba(148, 163, 184, 0.55)',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: '昨收',
+        })
+      }
+    } else if (intraday && baselinePrice !== null) {
+      const s = mainChart.addBaselineSeries({
+        baseValue: { type: 'price', price: baselinePrice },
+        topLineColor: colors.upHex,
+        topFillColor1: `${colors.upHex}40`,
+        topFillColor2: `${colors.upHex}05`,
+        bottomLineColor: colors.downHex,
+        bottomFillColor1: `${colors.downHex}05`,
+        bottomFillColor2: `${colors.downHex}40`,
+        lineWidth: 2,
+      })
+      s.setData([
+        ...history.candles.map((c) => ({ time: c.time as Time, value: c.close })),
+        ...whitespaceTail,
+      ])
+      s.createPriceLine({
+        price: baselinePrice,
+        color: 'rgba(148, 163, 184, 0.6)',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: '昨收',
+      })
     } else {
-      const first = history.candles[0]?.close ?? 0
-      const last = history.candles[history.candles.length - 1]?.close ?? 0
+      const total = history.candles.length
+      const startIdx =
+        !intraday && history.initialBars && history.initialBars < total
+          ? Math.max(0, total - history.initialBars)
+          : 0
+      const first = history.candles[startIdx]?.close ?? 0
+      const last = history.candles[total - 1]?.close ?? 0
       const lineColor = last >= first ? colors.upHex : colors.downHex
       const s = mainChart.addAreaSeries({
         lineColor,
@@ -133,67 +253,97 @@ export function StockChart({
         bottomColor: `${lineColor}00`,
         lineWidth: 2,
       })
-      s.setData(history.candles.map((c) => ({ time: c.time, value: c.close })))
+      s.setData([
+        ...history.candles.map((c) => ({ time: c.time as Time, value: c.close })),
+        ...whitespaceTail,
+      ])
     }
 
-    // Overlays: MA5 / MA20 / MA60 / BOLL
-    if (showMA5 && history.ma5.length > 0) {
-      mainChart
-        .addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(history.ma5)
-    }
-    if (showMA20 && history.ma20.length > 0) {
-      mainChart
-        .addLineSeries({ color: '#38bdf8', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(history.ma20)
-    }
-    if (showMA60 && history.ma60.length > 0) {
-      mainChart
-        .addLineSeries({ color: '#c084fc', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(history.ma60)
-    }
-    if (showBoll && history.bbUpper.length > 0 && history.bbLower.length > 0) {
-      mainChart
-        .addLineSeries({
-          color: 'rgba(148, 163, 184, 0.75)',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        })
-        .setData(history.bbUpper)
-      mainChart
-        .addLineSeries({
-          color: 'rgba(148, 163, 184, 0.75)',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        })
-        .setData(history.bbLower)
+    // Overlays: VWAP for 1D; MA5 / MA20 / MA60 / BOLL for daily ranges
+    if (intraday) {
+      if (showVwap && history.vwap && history.vwap.length > 0) {
+        mainChart
+          .addLineSeries({
+            color: '#f59e0b',
+            lineWidth: 1,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          })
+          .setData(history.vwap.map((p) => ({ time: p.time as Time, value: p.value })))
+      }
+    } else {
+      if (showMA5 && history.ma5.length > 0) {
+        mainChart
+          .addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
+          .setData(history.ma5.map((p) => ({ time: p.time as Time, value: p.value })))
+      }
+      if (showMA20 && history.ma20.length > 0) {
+        mainChart
+          .addLineSeries({ color: '#38bdf8', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
+          .setData(history.ma20.map((p) => ({ time: p.time as Time, value: p.value })))
+      }
+      if (showMA60 && history.ma60.length > 0) {
+        mainChart
+          .addLineSeries({ color: '#c084fc', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
+          .setData(history.ma60.map((p) => ({ time: p.time as Time, value: p.value })))
+      }
+      if (showBoll && history.bbUpper.length > 0 && history.bbLower.length > 0) {
+        mainChart
+          .addLineSeries({
+            color: 'rgba(148, 163, 184, 0.75)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          })
+          .setData(history.bbUpper.map((p) => ({ time: p.time as Time, value: p.value })))
+        mainChart
+          .addLineSeries({
+            color: 'rgba(148, 163, 184, 0.75)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          })
+          .setData(history.bbLower.map((p) => ({ time: p.time as Time, value: p.value })))
+      }
     }
 
-    // --- Sub-Chart Series ---
+    // --- Sub-Chart Series (aligned 1:1 with main candles timestamps via whitespace) ---
     if (subIndicator === 'vol') {
       const volSeries = subChart.addHistogramSeries({
         priceFormat: { type: 'volume' },
         lastValueVisible: false,
         priceLineVisible: false,
       })
-      volSeries.setData(
-        history.volumes.map((v) => ({
-          time: v.time,
-          value: v.value,
-          color: v.isUp ? colors.upVol : colors.downVol,
-        }))
-      )
+      const volEntryMap = new Map(history.volumes.map((v) => [String(v.time), v]))
+      volSeries.setData([
+        ...history.candles.map((c) => {
+          const v = volEntryMap.get(String(c.time))
+          return v
+            ? {
+                time: c.time as Time,
+                value: v.value,
+                color: v.isUp ? colors.upVol : colors.downVol,
+              }
+            : { time: c.time as Time }
+        }),
+        ...whitespaceTail,
+      ])
     } else if (subIndicator === 'rsi' && history.rsi14.length > 0) {
       const rsiSeries = subChart.addLineSeries({
         color: '#a78bfa',
         lineWidth: 2,
         priceLineVisible: false,
       })
-      rsiSeries.setData(history.rsi14)
+      const rsiMap = new Map(history.rsi14.map((p) => [String(p.time), p.value]))
+      rsiSeries.setData([
+        ...history.candles.map((c) => {
+          const v = rsiMap.get(String(c.time))
+          return v !== undefined ? { time: c.time as Time, value: v } : { time: c.time as Time }
+        }),
+        ...whitespaceTail,
+      ])
       rsiSeries.createPriceLine({
         price: 70,
         color: 'rgba(246, 70, 93, 0.5)',
@@ -215,19 +365,22 @@ export function StockChart({
         lastValueVisible: false,
         priceLineVisible: false,
       })
-      histSeries.setData(
-        history.macdHist.map((h) => ({
-          time: h.time,
-          value: h.value,
-          color: h.value >= 0 ? colors.upVol : colors.downVol,
-        }))
-      )
+      const histMap = new Map(history.macdHist.map((h) => [String(h.time), h.value]))
+      histSeries.setData([
+        ...history.candles.map((c) => {
+          const v = histMap.get(String(c.time))
+          return v !== undefined
+            ? { time: c.time as Time, value: v, color: v >= 0 ? colors.upVol : colors.downVol }
+            : { time: c.time as Time }
+        }),
+        ...whitespaceTail,
+      ])
       subChart
         .addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(history.macdDif)
+        .setData(history.macdDif.map((p) => ({ time: p.time as Time, value: p.value })))
       subChart
         .addLineSeries({ color: '#38bdf8', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(history.macdDea)
+        .setData(history.macdDea.map((p) => ({ time: p.time as Time, value: p.value })))
     }
 
     // Sync time scales between main & sub chart
@@ -245,29 +398,106 @@ export function StockChart({
       syncing = false
     })
 
-    mainChart.timeScale().fitContent()
-    subChart.timeScale().fitContent()
+    const applyInitialViewport = () => {
+      const total = history.candles.length
+      if (!intraday && history.initialBars && history.initialBars < total) {
+        const from = Math.max(0, total - history.initialBars)
+        const to = total - 1
+        mainChart.timeScale().setVisibleLogicalRange({ from, to })
+        subChart.timeScale().setVisibleLogicalRange({ from, to })
+      } else {
+        mainChart.timeScale().fitContent()
+        subChart.timeScale().fitContent()
+      }
+    }
+
+    applyInitialViewport()
 
     mainChart.subscribeCrosshairMove((param) => {
       if (!param.time) {
         setHoverInfo(null)
         return
       }
-      setHoverInfo(candleMap.get(String(param.time)) ?? null)
+      const key = String(param.time)
+      const c = candleMap.get(key)
+      if (!c) {
+        setHoverInfo(null)
+        return
+      }
+      setHoverInfo({
+        label: intraday ? formatTwClock(param.time) : String(param.time),
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: volMap.get(key),
+        vwap: vwapMap.get(key),
+      })
     })
 
+    let prevWidth = mainEl.clientWidth
     const ro = new ResizeObserver(() => {
-      if (mainEl.clientWidth > 0 && mainEl.clientHeight > 0) {
-        mainChart.applyOptions({ width: mainEl.clientWidth, height: mainEl.clientHeight })
+      const nextWidth = mainEl.clientWidth
+      if (nextWidth > 0 && mainEl.clientHeight > 0) {
+        mainChart.applyOptions({ width: nextWidth, height: mainEl.clientHeight })
       }
       if (subEl.clientWidth > 0 && subEl.clientHeight > 0) {
         subChart.applyOptions({ width: subEl.clientWidth, height: subEl.clientHeight })
       }
+      if (prevWidth === 0 && nextWidth > 0) {
+        applyInitialViewport()
+      }
+      prevWidth = nextWidth
     })
     ro.observe(mainEl)
     ro.observe(subEl)
 
+    // Zoom chart only on Ctrl + Wheel (or Cmd + Wheel); plain mouse wheel scrolls the page normally
+    const totalSlots = history.candles.length + whitespaceTail.length
+    const handleCtrlWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+
+      const ts = mainChart.timeScale()
+      const currentRange = ts.getVisibleLogicalRange()
+      if (!currentRange) return
+
+      const span = currentRange.to - currentRange.from
+      if (span <= 0) return
+
+      const zoomFactor = e.deltaY > 0 ? 1.15 : 1 / 1.15
+      const minBars = 5
+      const maxBars = Math.max(totalSlots, minBars)
+      const nextSpan = Math.min(maxBars, Math.max(minBars, span * zoomFactor))
+
+      const rect = mainEl.getBoundingClientRect()
+      const priceScaleWidth = mainChart.priceScale('right').width() || 56
+      const plotWidth = Math.max(1, rect.width - priceScaleWidth)
+      const relX = Math.min(1, Math.max(0, (e.clientX - rect.left) / plotWidth))
+      const anchor = currentRange.from + span * relX
+
+      let nextFrom = anchor - nextSpan * relX
+      let nextTo = anchor + nextSpan * (1 - relX)
+
+      const maxIdx = Math.max(0, totalSlots - 1)
+      if (nextTo > maxIdx) {
+        nextFrom -= nextTo - maxIdx
+        nextTo = maxIdx
+      }
+      if (nextFrom < 0) {
+        nextTo = Math.min(maxIdx, nextTo - nextFrom)
+        nextFrom = 0
+      }
+
+      ts.setVisibleLogicalRange({ from: nextFrom, to: nextTo })
+    }
+
+    mainEl.addEventListener('wheel', handleCtrlWheel, { passive: false })
+    subEl.addEventListener('wheel', handleCtrlWheel, { passive: false })
+
     return () => {
+      mainEl.removeEventListener('wheel', handleCtrlWheel)
+      subEl.removeEventListener('wheel', handleCtrlWheel)
       ro.disconnect()
       mainChart.remove()
       subChart.remove()
@@ -276,7 +506,10 @@ export function StockChart({
     }
   }, [
     history,
+    quote?.previousClose,
     chartType,
+    rangeResetTick,
+    showVwap,
     showMA5,
     showMA20,
     showMA60,
@@ -290,6 +523,14 @@ export function StockChart({
 
   const hasOrderBook = (quote?.bids?.length ?? 0) > 0 || (quote?.asks?.length ?? 0) > 0
 
+  const hoverDiff =
+    hoverInfo && refPrevClose !== null && refPrevClose !== 0
+      ? {
+          change: hoverInfo.close - refPrevClose,
+          pct: ((hoverInfo.close - refPrevClose) / refPrevClose) * 100,
+        }
+      : null
+
   return (
     <div className="space-y-3">
       {/* Controls Bar */}
@@ -300,7 +541,13 @@ export function StockChart({
             <button
               key={r.key}
               type="button"
-              onClick={() => onRangeChange(r.key)}
+              onClick={() => {
+                if (range === r.key) {
+                  setRangeResetTick((n) => n + 1)
+                } else {
+                  onRangeChange(r.key)
+                }
+              }}
               className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
                 range === r.key
                   ? 'bg-sky-500 text-slate-950'
@@ -314,55 +561,71 @@ export function StockChart({
 
         {/* Overlays + Chart Type */}
         <div className="flex items-center gap-1.5 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setShowMA5((v) => !v)}
-            className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-              showMA5
-                ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
-                : 'border-[#232936] text-slate-500'
-            }`}
-          >
-            MA5
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowMA20((v) => !v)}
-            className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-              showMA20
-                ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                : 'border-[#232936] text-slate-500'
-            }`}
-          >
-            MA20
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowMA60((v) => !v)}
-            className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-              showMA60
-                ? 'border-purple-500/50 bg-purple-500/15 text-purple-300'
-                : 'border-[#232936] text-slate-500'
-            }`}
-          >
-            MA60
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowBoll((v) => !v)}
-            className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-              showBoll
-                ? 'border-slate-400/60 bg-slate-500/20 text-slate-200'
-                : 'border-[#232936] text-slate-500'
-            }`}
-          >
-            BOLL
-          </button>
+          {isIntradayRange ? (
+            <button
+              type="button"
+              onClick={() => setShowVwap((v) => !v)}
+              className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                showVwap
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                  : 'border-[#232936] text-slate-500'
+              }`}
+            >
+              均價 VWAP
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowMA5((v) => !v)}
+                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                  showMA5
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                    : 'border-[#232936] text-slate-500'
+                }`}
+              >
+                MA5
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMA20((v) => !v)}
+                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                  showMA20
+                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                    : 'border-[#232936] text-slate-500'
+                }`}
+              >
+                MA20
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMA60((v) => !v)}
+                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                  showMA60
+                    ? 'border-purple-500/50 bg-purple-500/15 text-purple-300'
+                    : 'border-[#232936] text-slate-500'
+                }`}
+              >
+                MA60
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowBoll((v) => !v)}
+                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                  showBoll
+                    ? 'border-slate-400/60 bg-slate-500/20 text-slate-200'
+                    : 'border-[#232936] text-slate-500'
+                }`}
+              >
+                BOLL
+              </button>
+            </>
+          )}
 
           <div className="flex items-center bg-[#0b0e11] p-0.5 rounded-md border border-[#232936] ml-1">
             <button
               type="button"
-              title="K線圖"
+              title={isIntradayRange ? '分時 K 線' : 'K線圖'}
               onClick={() => setChartType('candlestick')}
               className={`p-1 rounded cursor-pointer ${
                 chartType === 'candlestick' ? 'bg-[#232936] text-white' : 'text-slate-400'
@@ -372,7 +635,7 @@ export function StockChart({
             </button>
             <button
               type="button"
-              title="折線圖"
+              title={isIntradayRange ? '分時走勢曲線' : '折線圖'}
               onClick={() => setChartType('line')}
               className={`p-1 rounded cursor-pointer ${
                 chartType === 'line' ? 'bg-[#232936] text-white' : 'text-slate-400'
@@ -384,18 +647,54 @@ export function StockChart({
         </div>
       </div>
 
-      {/* OHLC Readout */}
+      {/* OHLC / Intraday Readout */}
       <div className="h-4 flex items-center gap-3 text-[11px] text-slate-400 tabular-nums overflow-x-auto no-scrollbar">
         {hoverInfo ? (
-          <>
-            <span className="text-slate-200 font-medium">{hoverInfo.time}</span>
-            <span>開 {formatPrice(hoverInfo.open)}</span>
-            <span>高 {formatPrice(hoverInfo.high)}</span>
-            <span>低 {formatPrice(hoverInfo.low)}</span>
-            <span className="text-slate-100 font-semibold">收 {formatPrice(hoverInfo.close)}</span>
-          </>
+          isIntraday ? (
+            <>
+              <span className="text-slate-200 font-medium">
+                {history?.sessionDate ? `${history.sessionDate} ` : ''}
+                {hoverInfo.label}
+              </span>
+              <span className="text-slate-100 font-semibold">價 {formatPrice(hoverInfo.close)}</span>
+              {hoverDiff && (
+                <span
+                  className={`font-medium ${
+                    hoverDiff.change > 0
+                      ? colors.upText
+                      : hoverDiff.change < 0
+                        ? colors.downText
+                        : 'text-slate-300'
+                  }`}
+                >
+                  {formatSigned(hoverDiff.change)} ({formatSigned(hoverDiff.pct, '%')})
+                </span>
+              )}
+              {hoverInfo.vwap !== undefined && (
+                <span className="text-amber-300">均 {formatPrice(hoverInfo.vwap)}</span>
+              )}
+              {hoverInfo.volume !== undefined && (
+                <span>量 {formatLots(hoverInfo.volume)}</span>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="text-slate-200 font-medium">{hoverInfo.label}</span>
+              <span>開 {formatPrice(hoverInfo.open)}</span>
+              <span>高 {formatPrice(hoverInfo.high)}</span>
+              <span>低 {formatPrice(hoverInfo.low)}</span>
+              <span className="text-slate-100 font-semibold">收 {formatPrice(hoverInfo.close)}</span>
+            </>
+          )
+        ) : isIntraday ? (
+          <span className="text-slate-500">
+            {history?.sessionDate ? `${history.sessionDate} ` : ''}
+            當日分時走勢 (09:00–13:30)
+            {refPrevClose !== null ? ` · 昨收 ${formatPrice(refPrevClose)}` : ''}
+            {' · Ctrl+滾輪縮放'}
+          </span>
         ) : (
-          <span className="text-slate-500">滑動或長按圖表檢視每日開高低收</span>
+          <span className="text-slate-500">滑動檢視每日開高低收 · Ctrl+滾輪縮放</span>
         )}
       </div>
 

@@ -1,7 +1,8 @@
 export type ColorMode = 'tw' | 'us' // 'tw' = 紅漲綠跌, 'us' = 綠漲紅跌
-export type TimeRange = '1mo' | '3mo' | '6mo' | '1y' | '2y'
+export type TimeRange = '1d' | '1mo' | '3mo' | '6mo' | '1y' | '2y'
 export type ChartType = 'candlestick' | 'line'
 export type SubIndicator = 'vol' | 'rsi' | 'macd'
+export type ChartTime = string | number
 
 export interface OrderBookLevel {
   price: number
@@ -32,7 +33,7 @@ export interface StockQuote {
 }
 
 export interface CandlePoint {
-  time: string
+  time: ChartTime
   open: number
   high: number
   low: number
@@ -40,21 +41,28 @@ export interface CandlePoint {
 }
 
 export interface VolumePoint {
-  time: string
+  time: ChartTime
   value: number
   isUp: boolean
 }
 
 export interface LinePoint {
-  time: string
+  time: ChartTime
   value: number
 }
 
 export interface StockHistory {
   symbol: string
   range: TimeRange
+  initialBars?: number | null
+  isIntraday?: boolean
+  sessionDate?: string | null
+  sessionStart?: number | null
+  sessionEnd?: number | null
+  previousClose?: number | null
   candles: CandlePoint[]
   volumes: VolumePoint[]
+  vwap?: LinePoint[]
   ma5: LinePoint[]
   ma20: LinePoint[]
   ma60: LinePoint[]
@@ -119,4 +127,78 @@ export interface WatchlistGroup {
   id: string
   name: string
   symbols: string[]
+}
+
+export type ScreenerStrategy = 'institutional' | 'volume' | 'co_buy' | 'resonance' | 'turnover'
+export type ScreenerInvestor = 'total' | 'foreign' | 'trust'
+
+export interface ScreenerItem {
+  symbol: string
+  code: string
+  name: string
+  exchange: string
+  isEtf: boolean
+  price: number
+  change: number
+  changePercent: number | null
+  volume: number
+  tradeValue: number
+  avgVolume5d: number
+  volumeRatio: number
+  foreignToday: number
+  trustToday: number
+  dealerToday: number
+  totalToday: number
+  foreign5d: number
+  trust5d: number
+  dealer5d: number
+  total5d: number
+  foreignStreak: number
+  trustStreak: number
+  totalStreak: number
+}
+
+export interface ScreenerResponse {
+  asOfDate: string
+  tradingDays: string[]
+  totalScanned: number
+  strategy: ScreenerStrategy
+  counts: Record<ScreenerStrategy, number>
+  results: ScreenerItem[]
+}
+
+export type LiveScreenerStrategy = 'gainers' | 'turnover' | 'est_volume' | 'near_high'
+
+export interface LiveScreenerItem {
+  symbol: string
+  code: string
+  name: string
+  exchange: string
+  isEtf: boolean
+  price: number
+  previousClose: number | null
+  open: number | null
+  dayHigh: number | null
+  dayLow: number | null
+  change: number | null
+  changePercent: number | null
+  volume: number
+  estVolume: number
+  avgVolume5d: number
+  estVolumeRatio: number
+  estTradeValue: number
+  isLimitUp: boolean
+  nearHighPct: number | null
+  lastDate: string | null
+  tradeTime: string | null
+}
+
+export interface LiveScreenerResponse {
+  isMarketOpen: boolean
+  marketStatus: string
+  poolSize: number
+  updatedAt: number
+  strategy: LiveScreenerStrategy
+  counts: Record<LiveScreenerStrategy, number>
+  results: LiveScreenerItem[]
 }
