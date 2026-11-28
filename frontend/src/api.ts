@@ -79,6 +79,7 @@ export async function fetchScreener(options: {
   minVolRatio: number
   minVolume: number
   excludeEtf: boolean
+  onlyUp: boolean
   refresh?: boolean
 }): Promise<ScreenerResponse> {
   const params = new URLSearchParams({
@@ -88,6 +89,7 @@ export async function fetchScreener(options: {
     min_vol_ratio: String(options.minVolRatio),
     min_volume: String(options.minVolume),
     exclude_etf: String(options.excludeEtf),
+    only_up: String(options.onlyUp),
     refresh: String(Boolean(options.refresh)),
   })
   const res = await fetch(`${API_BASE}/api/screener?${params.toString()}`)

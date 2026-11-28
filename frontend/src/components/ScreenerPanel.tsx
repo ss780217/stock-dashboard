@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
+  Award,
   Banknote,
   Check,
   Flame,
   Loader2,
   Plus,
   RefreshCw,
+  Rocket,
+  ShieldCheck,
   Sparkles,
   TrendingUp,
   Users,
@@ -31,7 +34,14 @@ interface ScreenerPanelProps {
   onAddToWatchlist: (symbol: string) => void
 }
 
-type SortField = 'default' | 'price' | 'changePercent' | 'tradeValue' | 'volume' | 'volumeRatio' | 'streak' | 'inst5d'
+type SortField =
+  | 'default'
+  | 'price'
+  | 'changePercent'
+  | 'tradeValue'
+  | 'volumeRatio'
+  | 'primaryMetric'
+  | 'secondaryMetric'
 
 const STRATEGY_TABS: {
   key: ScreenerStrategy
@@ -61,7 +71,19 @@ const STRATEGY_TABS: {
       title: '法人連續買超',
       formula: '從最新交易日往前計算外資 / 投信 / 三大法人連續買超 (>0) 天數，並累計近 5 日買超張數。',
       meaning: '法人通常分批建倉，連買 3～6 天代表波段籌碼持續進駐。',
-      usage: '可切到「投信」找中小型作帳／認養股，或切「外資」看大型權值股，並優先挑成交值大、股價剛起漲的標的。',
+      usage: '可切到「投信」找中小型作帳／認養股，並參考「買超占量%」確認法人鎖碼力道。',
+    },
+  },
+  {
+    key: 'trust_first',
+    label: '投信首買',
+    desc: '前 4 日投信未買或賣超，今日突然轉為買超點火（≥200張或≥2千萬）',
+    icon: Rocket,
+    guide: {
+      title: '投信首買（由賣轉買點火）',
+      formula: '昨日投信 ≤ 0 且前 4 日累計 ≤ 0，今日投信轉買超（≥ 200 張或買超金額 ≥ 2,000 萬）。',
+      meaning: '相較已連買多日的高位股，投信第一天進場往往是研究員剛訪查完、開始建倉的起漲訊號。',
+      usage: '優先挑「投信買超金額大、占日量%高、且剛收紅站上均線」的標的。',
     },
   },
   {
@@ -73,7 +95,7 @@ const STRATEGY_TABS: {
       title: '突發爆量（盤後）',
       formula: '量比 = 最新交易日成交張數 ÷ 前 5 個交易日平均成交張數。',
       meaning: '量比 ≥ 2.0x 代表今天成交量是過去一週平均的 2 倍以上，籌碼出現重大換手。',
-      usage: '搭配漲跌幅判斷：帶量上漲常是突破起漲訊號；若爆量收黑則可能是高檔出貨或利多出盡。',
+      usage: '可開啟「只看收紅」濾掉爆量長黑出貨，專注找帶量上漲的突破股。',
     },
   },
   {
@@ -85,7 +107,7 @@ const STRATEGY_TABS: {
       title: '土洋合買（外資＋投信同買）',
       formula: '篩選當日「外資買超 > 0」且「投信買超 > 0」的個股，依兩者合計買超張數排序。',
       meaning: '外資與本土投信看多方向一致，籌碼共識度高、較不容易出現你買我丟的對作。',
-      usage: '特別適合挑選具波段延續性的強勢股，可再點進個股看 K 線位置是否剛突破均線。',
+      usage: '特別適合挑選具波段延續性的強勢股，可再點進個股看 K 線位置與大戶持股。',
     },
   },
   {
@@ -97,7 +119,31 @@ const STRATEGY_TABS: {
       title: '爆量＋法人齊買（量價籌碼共振）',
       formula: '同時符合「量比放大（預設 ≥ 1.8x）」且「當日三大法人合計買超 > 0」。',
       meaning: '過濾掉純散戶當沖爆量，鎖定「有量且是法人真金白銀買進」的焦點強勢股。',
-      usage: '適合做為每日盤後最精簡的重點觀察名單，點進 K 線與籌碼頁確認趨勢與大戶持股即可。',
+      usage: '適合做為每日盤後最精簡的重點觀察名單，點進 K 線與籌碼頁確認趨勢即可。',
+    },
+  },
+  {
+    key: 'rs_leader',
+    label: '強於大盤 RS',
+    desc: '近 5 個交易日漲幅大幅領先加權指數（超額報酬 ≥ +3%）',
+    icon: Award,
+    guide: {
+      title: '相對強度 RS（強於大盤）',
+      formula: 'RS = 個股近 5 日漲跌幅 − 加權指數同期近 5 日漲跌幅（篩選 RS ≥ +3%）。',
+      meaning: '大盤盤整或回檔時仍逆勢創高、或大盤漲時噴更兇的領頭羊，台股動能回測長期有效。',
+      usage: '搭配「近5日法人買超 > 0」與「大戶持股%高」，最容易抓到強者恆強的主流波段股。',
+    },
+  },
+  {
+    key: 'value_div',
+    label: '低估值高息',
+    desc: '本益比 PE ≤ 15、殖利率 ≥ 4% 且近 5 日法人買超之防禦價值股',
+    icon: ShieldCheck,
+    guide: {
+      title: '低估值高息＋法人買',
+      formula: '證交所官方 BWIBBU_ALL：0 < 本益比 PE ≤ 15、殖利率 ≥ 4%，且近 5 日三大法人買超 > 0。',
+      meaning: '兼具低評價、高配息保護與法人進場啟動訊號，避開只便宜但沒人買的價值陷阱。',
+      usage: '適合震盪盤布局穩健波段或存股加碼點，點進籌碼頁可再確認集保大戶是否集中。',
     },
   },
 ]
@@ -111,12 +157,13 @@ export function ScreenerPanel({
   const colors = getTrendColors(colorMode)
   const existingSet = useMemo(() => new Set(existingSymbols.map((s) => s.toUpperCase())), [existingSymbols])
 
-  const [strategy, setStrategy] = useState<ScreenerStrategy>('institutional')
+  const [strategy, setStrategy] = useState<ScreenerStrategy>('turnover')
   const [investor, setInvestor] = useState<ScreenerInvestor>('total')
   const [minStreak, setMinStreak] = useState<number>(3)
   const [minVolRatio, setMinVolRatio] = useState<number>(2.0)
   const [minVolume, setMinVolume] = useState<number>(1000)
   const [excludeEtf, setExcludeEtf] = useState<boolean>(true)
+  const [onlyUp, setOnlyUp] = useState<boolean>(false)
 
   const [sortField, setSortField] = useState<SortField>('default')
   const [sortAsc, setSortAsc] = useState<boolean>(false)
@@ -142,17 +189,18 @@ export function ScreenerPanel({
           minVolRatio,
           minVolume,
           excludeEtf,
+          onlyUp,
           refresh: forceRefresh,
         })
         setData(res)
       } catch (e) {
-        setError(e instanceof Error ? e.message : '智慧選股載入失敗')
+        setError(e instanceof Error ? e.message : '盤後選股載入失敗')
       } finally {
         setLoading(false)
         setRefreshing(false)
       }
     },
-    [strategy, investor, minStreak, minVolRatio, minVolume, excludeEtf]
+    [strategy, investor, minStreak, minVolRatio, minVolume, excludeEtf, onlyUp]
   )
 
   useEffect(() => {
@@ -193,6 +241,27 @@ export function ScreenerPanel({
     [investor]
   )
 
+  const getPrimarySortVal = useCallback(
+    (item: ScreenerItem) => {
+      if (strategy === 'value_div') return item.dividendYield ?? -Infinity
+      if (strategy === 'rs_leader') return item.rs5d ?? -Infinity
+      if (strategy === 'trust_first') return item.trustTodayValueWan
+      if (strategy === 'co_buy') return item.foreignToday + item.trustToday
+      return getStreak(item) * 1000 + item.instBuyPct
+    },
+    [strategy, getStreak]
+  )
+
+  const getSecondarySortVal = useCallback(
+    (item: ScreenerItem) => {
+      if (strategy === 'co_buy') return item.foreignToday + item.trustToday
+      if (strategy === 'trust_first') return item.trustBuyPct
+      if (strategy === 'value_div') return item.total5d
+      return getInst5d(item)
+    },
+    [strategy, getInst5d]
+  )
+
   const sortedResults = useMemo(() => {
     const list = data?.results ?? []
     if (sortField === 'default') return list
@@ -208,22 +277,19 @@ export function ScreenerPanel({
       } else if (sortField === 'tradeValue') {
         av = a.tradeValue
         bv = b.tradeValue
-      } else if (sortField === 'volume') {
-        av = a.volume
-        bv = b.volume
       } else if (sortField === 'volumeRatio') {
         av = a.volumeRatio
         bv = b.volumeRatio
-      } else if (sortField === 'streak') {
-        av = getStreak(a)
-        bv = getStreak(b)
-      } else if (sortField === 'inst5d') {
-        av = getInst5d(a)
-        bv = getInst5d(b)
+      } else if (sortField === 'primaryMetric') {
+        av = getPrimarySortVal(a)
+        bv = getPrimarySortVal(b)
+      } else if (sortField === 'secondaryMetric') {
+        av = getSecondarySortVal(a)
+        bv = getSecondarySortVal(b)
       }
       return sortAsc ? av - bv : bv - av
     })
-  }, [data, sortField, sortAsc, getStreak, getInst5d])
+  }, [data, sortField, sortAsc, getPrimarySortVal, getSecondarySortVal])
 
   const SortIcon = ({ col }: { col: SortField }) => {
     if (sortField !== col) return null
@@ -232,6 +298,74 @@ export function ScreenerPanel({
 
   const activeMeta = STRATEGY_TABS.find((t) => t.key === strategy)!
   const investorLabel = investor === 'foreign' ? '外資' : investor === 'trust' ? '投信' : '三大法人'
+
+  const primaryColMeta: { label: string; guide: TooltipGuide } =
+    strategy === 'value_div'
+      ? {
+          label: '殖利率 / PE',
+          guide: {
+            title: '殖利率 % / 本益比 PE',
+            text: '來自證交所 BWIBBU_ALL 官方每日估值資料，上方為現金殖利率，下方為本益比 PE。',
+          },
+        }
+      : strategy === 'rs_leader'
+        ? {
+            label: 'RS 勝大盤',
+            guide: {
+              title: '近 5 日相對強度 RS',
+              formula: '個股近 5 日漲跌幅 − 加權指數近 5 日漲跌幅。',
+              meaning: '正值越大代表越領先大盤、多方動能越強。',
+            },
+          }
+        : strategy === 'trust_first'
+          ? {
+              label: '今日投信(張/萬)',
+              guide: {
+                title: '今日投信買超張數與估算金額',
+                text: '上方為今日投信買超張數，下方為換算之買超金額（萬元）。',
+              },
+            }
+          : strategy === 'co_buy'
+            ? {
+                label: '今日外資 / 投信',
+                guide: {
+                  title: '今日外資與投信買超（張）',
+                  text: '列出當日外資與投信個別買超張數，確認雙主力買進力道。',
+                },
+              }
+            : {
+                label: '連買 / 占量%',
+                guide: {
+                  title: '法人連買天數 / 今日買超占成交量 %',
+                  formula: '占量% = 今日三大法人買賣超張數 ÷ 今日總成交張數。',
+                  meaning: '占量% ≥ 10% 代表法人鎖碼吸收力道顯著。',
+                },
+              }
+
+  const secondaryColMeta: { label: string; guide: TooltipGuide } =
+    strategy === 'co_buy'
+      ? {
+          label: '今日土洋 / 大戶%',
+          guide: {
+            title: '今日土洋合計(張) / 集保大戶%',
+            text: '上方為外資＋投信今日合計買超張數；下方為最新一週集保 ≥400 張大戶持股比例。',
+          },
+        }
+      : strategy === 'trust_first'
+        ? {
+            label: '投信占量% / 大戶%',
+            guide: {
+              title: '投信買超占量% / 集保大戶%',
+              text: '上方為今日投信買超占成交量比例；下方為最新一週集保 ≥400 張大戶持股比例。',
+            },
+          }
+        : {
+            label: `近5日${investorLabel} / 大戶%`,
+            guide: {
+              title: `近 5 日${investorLabel}累計(張) / 集保大戶%`,
+              text: '上方為近 5 個交易日累計買賣超張數；下方為最新一週集保 ≥400 張大戶持股比例。',
+            },
+          }
 
   return (
     <div className="space-y-3">
@@ -245,15 +379,17 @@ export function ScreenerPanel({
             <div>
               <h1 className="text-base font-bold text-white leading-tight">盤後選股</h1>
               <p className="text-[11px] text-slate-400">
-                上市全市場盤後掃描（TWSE 官方三大法人＋日成交值／量）
+                上市全市場盤後掃描（TWSE 三大法人＋價量＋估值＋集保大戶）
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 text-[11px] text-slate-400">
+          <div className="flex items-center gap-2 text-[11px] text-slate-400 flex-wrap">
             {data && (
               <span className="px-2 py-1 rounded bg-[#0b0e11] border border-[#232936] font-mono">
-                基準日 {data.asOfDate} · 掃描 {data.totalScanned.toLocaleString('en-US')} 檔
+                基準日 {data.asOfDate} · {data.totalScanned.toLocaleString('en-US')} 檔
+                {data.marketReturn5d !== null &&
+                  ` · 5日大盤 ${formatSigned(data.marketReturn5d, '%')}`}
               </span>
             )}
             <button
@@ -268,8 +404,8 @@ export function ScreenerPanel({
           </div>
         </div>
 
-        {/* 5 Strategy Tabs */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        {/* 8 Strategy Tabs (2x4 grid) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {STRATEGY_TABS.map((tab) => {
             const Icon = tab.icon
             const active = strategy === tab.key
@@ -286,13 +422,13 @@ export function ScreenerPanel({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold">
-                      <Icon className={`w-3.5 h-3.5 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
-                      {tab.label}
+                    <span className="flex items-center gap-1.5 text-xs font-semibold truncate">
+                      <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+                      <span className="truncate">{tab.label}</span>
                     </span>
                     {count !== undefined && (
                       <span
-                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 ${
                           active ? 'bg-sky-500/25 text-sky-200' : 'bg-[#1a2030] text-slate-400'
                         }`}
                       >
@@ -394,6 +530,19 @@ export function ScreenerPanel({
               ))}
             </div>
 
+            {/* Only Up (Red Candle) Toggle */}
+            <button
+              type="button"
+              onClick={() => setOnlyUp((v) => !v)}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded border cursor-pointer ${
+                onlyUp
+                  ? 'bg-[#f6465d]/20 text-[#f6465d] border-[#f6465d]/50'
+                  : 'bg-[#0b0e11] text-slate-400 border-[#232936] hover:text-slate-200'
+              }`}
+            >
+              {onlyUp ? '✓ 只看收紅' : '只看收紅'}
+            </button>
+
             {/* Exclude ETF Toggle */}
             <button
               type="button"
@@ -417,13 +566,13 @@ export function ScreenerPanel({
         {loading && !data ? (
           <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
             <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
-            <span>正在掃描上市全市場近 6 個交易日法人與價量資料...</span>
+            <span>正在掃描上市全市場近 6 個交易日法人、價量、估值與大戶資料...</span>
           </div>
         ) : error ? (
           <div className="py-12 text-center text-xs text-red-400">{error}</div>
         ) : sortedResults.length === 0 ? (
           <div className="py-12 text-center text-xs text-slate-500">
-            目前條件下無符合個股，可嘗試降低「最低成交量」或「連買天數／量比」門檻
+            目前條件下無符合個股，可嘗試降低「最低成交量」或取消「只看收紅」濾網
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -486,25 +635,29 @@ export function ScreenerPanel({
                       </button>
                     </InfoTooltip>
                   </th>
-                  <th className="py-2 px-2 text-right hidden sm:table-cell">
-                    <button
-                      type="button"
-                      onClick={() => handleSort('streak')}
-                      className="hover:text-slate-200 cursor-pointer"
-                    >
-                      {strategy === 'co_buy' ? '今日外資/投信' : `${investorLabel}連買`}
-                      <SortIcon col="streak" />
-                    </button>
-                  </th>
                   <th className="py-2 px-2 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleSort('inst5d')}
-                      className="hover:text-slate-200 cursor-pointer"
-                    >
-                      {strategy === 'co_buy' ? '今日土洋合計' : `近5日${investorLabel}(張)`}
-                      <SortIcon col="inst5d" />
-                    </button>
+                    <InfoTooltip guide={primaryColMeta.guide}>
+                      <button
+                        type="button"
+                        onClick={() => handleSort('primaryMetric')}
+                        className="hover:text-slate-200 cursor-pointer underline decoration-dotted decoration-slate-600 underline-offset-4"
+                      >
+                        {primaryColMeta.label}
+                        <SortIcon col="primaryMetric" />
+                      </button>
+                    </InfoTooltip>
+                  </th>
+                  <th className="py-2 px-2 text-right hidden sm:table-cell">
+                    <InfoTooltip guide={secondaryColMeta.guide}>
+                      <button
+                        type="button"
+                        onClick={() => handleSort('secondaryMetric')}
+                        className="hover:text-slate-200 cursor-pointer underline decoration-dotted decoration-slate-600 underline-offset-4"
+                      >
+                        {secondaryColMeta.label}
+                        <SortIcon col="secondaryMetric" />
+                      </button>
+                    </InfoTooltip>
                   </th>
                   <th className="py-2 px-3 text-right">操作</th>
                 </tr>
@@ -534,6 +687,11 @@ export function ScreenerPanel({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-semibold text-slate-100">{item.name}</span>
                           <span className="text-[11px] font-mono text-slate-400">{item.code}</span>
+                          {item.isTrustFirstBuy && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/35">
+                              投信首買
+                            </span>
+                          )}
                           {item.volumeRatio >= 2.0 && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                               {item.volumeRatio.toFixed(1)}x爆量
@@ -572,31 +730,86 @@ export function ScreenerPanel({
                         <div className="text-[10px] text-slate-400">{formatLots(item.volume)}</div>
                       </td>
 
-                      <td className="py-2 px-2 text-right hidden sm:table-cell">
-                        {strategy === 'co_buy' ? (
+                      {/* Dynamic Primary Metric Column */}
+                      <td className="py-2 px-2 text-right">
+                        {strategy === 'value_div' ? (
+                          <div>
+                            <div className="font-semibold text-emerald-300">
+                              {item.dividendYield !== null ? `${item.dividendYield.toFixed(2)}%` : '--'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              PE {item.pe !== null ? item.pe.toFixed(1) : '--'}
+                            </div>
+                          </div>
+                        ) : strategy === 'rs_leader' ? (
+                          <div>
+                            <div className={`font-semibold ${(item.rs5d ?? 0) > 0 ? colors.upText : colors.downText}`}>
+                              {formatSigned(item.rs5d, '%')}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              5日 {formatSigned(item.return5d, '%')}
+                            </div>
+                          </div>
+                        ) : strategy === 'trust_first' ? (
+                          <div>
+                            <div className={`font-semibold ${colors.upText}`}>
+                              {formatSignedInt(item.trustToday)}張
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              約 {item.trustTodayValueWan.toLocaleString('en-US')}萬
+                            </div>
+                          </div>
+                        ) : strategy === 'co_buy' ? (
                           <div className="text-[11px] space-y-0.5">
                             <div className={colors.upText}>外 {formatSignedInt(item.foreignToday)}</div>
                             <div className={colors.upText}>投 {formatSignedInt(item.trustToday)}</div>
                           </div>
-                        ) : streak > 0 ? (
-                          <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold">
-                            連買 {streak} 日
-                          </span>
                         ) : (
-                          <span className="text-slate-500">--</span>
+                          <div>
+                            {streak > 0 ? (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
+                                連買 {streak} 日
+                              </span>
+                            ) : (
+                              <span className="text-slate-500 text-[11px]">--</span>
+                            )}
+                            <div
+                              className={`text-[10px] mt-0.5 ${
+                                item.instBuyPct >= 10
+                                  ? 'text-amber-300 font-semibold'
+                                  : item.instBuyPct > 0
+                                    ? 'text-slate-400'
+                                    : 'text-slate-500'
+                              }`}
+                            >
+                              占量 {formatSigned(item.instBuyPct, '%', 1)}
+                            </div>
+                          </div>
                         )}
                       </td>
 
-                      <td className="py-2 px-2 text-right font-semibold">
+                      {/* Dynamic Secondary Metric Column + TDCC Whale % */}
+                      <td className="py-2 px-2 text-right hidden sm:table-cell">
                         {strategy === 'co_buy' ? (
-                          <span className={coBuyToday > 0 ? colors.upText : colors.downText}>
+                          <div className={`font-semibold ${coBuyToday > 0 ? colors.upText : colors.downText}`}>
                             {formatSignedInt(coBuyToday)}
-                          </span>
+                          </div>
+                        ) : strategy === 'trust_first' ? (
+                          <div className="font-semibold text-amber-300">
+                            {item.trustBuyPct.toFixed(1)}%
+                          </div>
                         ) : (
-                          <span className={inst5d > 0 ? colors.upText : inst5d < 0 ? colors.downText : 'text-slate-400'}>
+                          <div
+                            className={`font-semibold ${
+                              inst5d > 0 ? colors.upText : inst5d < 0 ? colors.downText : 'text-slate-400'
+                            }`}
+                          >
                             {formatSignedInt(inst5d)}
-                          </span>
+                          </div>
                         )}
+                        <div className="text-[10px] text-slate-500">
+                          {item.whaleOver400Pct !== null ? `大戶 ${item.whaleOver400Pct.toFixed(1)}%` : ''}
+                        </div>
                       </td>
 
                       <td className="py-2 px-3 text-right">

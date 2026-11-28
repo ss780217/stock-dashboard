@@ -1134,8 +1134,71 @@ def _fetch_twse_day_bundle(date_str: str) -> tuple[str, dict[str, dict[str, Any]
         return None
 
 
+def _load_bwibbu_map() -> dict[str, dict[str, float | None]]:
+    """Fetch official TWSE daily PE ratio, Dividend Yield %, and PB ratio for all listed stocks."""
+    cached = _get_cache("tw_bwibbu_all", SCREENER_TTL)
+    if cached is not None:
+        return cached
+
+    result: dict[str, dict[str, float | None]] = {}
+    try:
+        with httpx.Client(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get("https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL")
+            if resp.status_code == 200:
+                for row in resp.json():
+                    code = str(row.get("Code", "")).strip()
+                    if not code:
+                        continue
+                    result[code] = {
+                        "pe": _parse_twse_num(row.get("PEratio")),
+                        "dividendYield": _parse_twse_num(row.get("DividendYield")),
+                        "pb": _parse_twse_num(row.get("PBratio")),
+                    }
+        if result:
+            _set_cache("tw_bwibbu_all", result)
+    except Exception:
+        pass
+    return result
+
+
+def _load_tdcc_over400_map() -> dict[str, float]:
+    """Compute >=400 lots whale shareholding % for all stocks from cached TDCC open data."""
+    cached = _get_cache("tdcc_over400_map", TDCC_TTL)
+    if cached is not None:
+        return cached
+
+    tdcc = _load_tdcc_index()
+    over400_map: dict[str, float] = {}
+    for code, rows in tdcc.items():
+        pct_sum = 0.0
+        for r in rows:
+            lvl = _safe_int(r.get("持股分級"))
+            if lvl is not None and 12 <= lvl <= 15:
+                pct_sum += _safe_float(r.get("占集保庫存數比例%")) or 0.0
+        if pct_sum > 0:
+            over400_map[code] = round(pct_sum, 1)
+
+    if over400_map:
+        _set_cache("tdcc_over400_map", over400_map)
+    return over400_map
+
+
+def _fetch_taiex_5d_return() -> float | None:
+    """Compute TAIEX (^TWII) 5-trading-day return % for Relative Strength (RS) comparison."""
+    try:
+        df = yf.Ticker("^TWII").history(period="1mo", interval="1d", auto_adjust=False)
+        if df is not None and len(df) >= 6:
+            c_now = _safe_float(df.iloc[-1].get("Close"))
+            c_prev = _safe_float(df.iloc[-6].get("Close"))
+            if c_now is not None and c_prev is not None and c_prev > 0:
+                return round(((c_now - c_prev) / c_prev) * 100.0, 2)
+    except Exception:
+        pass
+    return None
+
+
 def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
-    """Fetch last 6 TWSE trading days and compute full-market institutional streaks & volume spikes."""
+    """Fetch last 6 TWSE trading days + BWIBBU valuation + TDCC whale % for full-market screening."""
     if not force_refresh:
         cached = _get_cache("tw_screener_universe", SCREENER_TTL)
         if cached is not None:
@@ -1151,6 +1214,10 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
 
     valid_days: list[tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = []
     with ThreadPoolExecutor(max_workers=3) as pool:
+        f_bwibbu = pool.submit(_load_bwibbu_map)
+        f_whale = pool.submit(_load_tdcc_over400_map)
+        f_mkt = pool.submit(_fetch_taiex_5d_return)
+
         for res in pool.map(_fetch_twse_day_bundle, candidates[:8]):
             if res is not None:
                 valid_days.append(res)
@@ -1158,6 +1225,10 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
             for res in pool.map(_fetch_twse_day_bundle, candidates[8:]):
                 if res is not None:
                     valid_days.append(res)
+
+        bwibbu_map = f_bwibbu.result()
+        whale_map = f_whale.result()
+        market_ret_5d = f_mkt.result()
 
     valid_days.sort(key=lambda x: x[0], reverse=True)
     valid_days = valid_days[:6]
@@ -1169,6 +1240,7 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
     as_of_date = trading_dates[0]
     latest_t86 = valid_days[0][1]
     latest_mi = valid_days[0][2]
+    oldest_mi = valid_days[-1][2] if len(valid_days) >= 2 else {}
 
     items: list[dict[str, Any]] = []
     for code, mi in latest_mi.items():
@@ -1177,6 +1249,7 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
         symbol = f"{code}.TW"
         name = TW_STOCK_NAMES.get(symbol) or mi["name"] or code
         is_etf = code.startswith("00")
+        close_p = mi["close"]
 
         vol_today = mi["volume"]
         prior_vols = [day_mi[code]["volume"] for _, _, day_mi in valid_days[1:] if code in day_mi]
@@ -1204,6 +1277,34 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
         total_5d = sum((d[1].get(code) or {}).get("total", 0) for d in days_for_sum)
 
         today_inst = latest_t86.get(code) or {"foreign": 0, "trust": 0, "dealer": 0, "total": 0}
+        inst_buy_pct = round((today_inst["total"] / vol_today) * 100.0, 1) if vol_today > 0 else 0.0
+        trust_buy_pct = round((today_inst["trust"] / vol_today) * 100.0, 1) if vol_today > 0 else 0.0
+        trust_today_val_wan = round((today_inst["trust"] * close_p * 1000.0) / 1e4)
+
+        # Trust First-Buy: yesterday <= 0 and prior 4-day sum <= 0, today turns meaningfully positive
+        yest_trust = (valid_days[1][1].get(code) or {}).get("trust", 0) if len(valid_days) >= 2 else 0
+        prior_trust_sum = sum((d[1].get(code) or {}).get("trust", 0) for d in valid_days[1:5])
+        is_trust_first_buy = bool(
+            today_inst["trust"] > 0
+            and yest_trust <= 0
+            and prior_trust_sum <= 0
+            and (today_inst["trust"] >= 200 or trust_today_val_wan >= 2000)
+        )
+
+        # 5-day return & Relative Strength (RS) vs TAIEX
+        old_close = (oldest_mi.get(code) or {}).get("close")
+        ret_5d = (
+            round(((close_p - old_close) / old_close) * 100.0, 2)
+            if old_close is not None and old_close > 0
+            else None
+        )
+        rs_5d = (
+            round(ret_5d - market_ret_5d, 2)
+            if ret_5d is not None and market_ret_5d is not None
+            else None
+        )
+
+        val_info = bwibbu_map.get(code) or {}
 
         items.append(
             {
@@ -1212,7 +1313,7 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
                 "name": name,
                 "exchange": "上市",
                 "isEtf": is_etf,
-                "price": mi["close"],
+                "price": close_p,
                 "change": mi["change"],
                 "changePercent": mi["changePercent"],
                 "volume": vol_today,
@@ -1230,6 +1331,16 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
                 "foreignStreak": foreign_streak,
                 "trustStreak": trust_streak,
                 "totalStreak": total_streak,
+                "instBuyPct": inst_buy_pct,
+                "trustBuyPct": trust_buy_pct,
+                "trustTodayValueWan": trust_today_val_wan,
+                "isTrustFirstBuy": is_trust_first_buy,
+                "return5d": ret_5d,
+                "rs5d": rs_5d,
+                "pe": val_info.get("pe"),
+                "dividendYield": val_info.get("dividendYield"),
+                "pb": val_info.get("pb"),
+                "whaleOver400Pct": whale_map.get(code),
             }
         )
 
@@ -1237,6 +1348,7 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
         "asOfDate": as_of_date,
         "tradingDays": trading_dates,
         "totalScanned": len(items),
+        "marketReturn5d": market_ret_5d,
         "items": items,
     }
     _set_cache("tw_screener_universe", universe)
@@ -1245,12 +1357,16 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
 
 @app.get("/api/screener")
 def get_screener(
-    strategy: str = Query("institutional", pattern="^(institutional|volume|co_buy|resonance|turnover)$"),
+    strategy: str = Query(
+        "turnover",
+        pattern="^(turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
+    ),
     investor: str = Query("total", pattern="^(total|foreign|trust)$"),
     min_streak: int = Query(3, ge=1, le=6),
     min_vol_ratio: float = Query(2.0, ge=1.2, le=10.0),
     min_volume: int = Query(1000, ge=0, le=50000),
     exclude_etf: bool = Query(True),
+    only_up: bool = Query(False),
     limit: int = Query(60, ge=10, le=150),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
@@ -1258,13 +1374,17 @@ def get_screener(
     base_items: list[dict[str, Any]] = [
         it
         for it in universe["items"]
-        if (not exclude_etf or not it["isEtf"]) and it["volume"] >= min_volume
+        if (not exclude_etf or not it["isEtf"])
+        and it["volume"] >= min_volume
+        and (not only_up or (it["change"] or 0) > 0)
     ]
 
     streak_field = f"{investor}Streak"
     sum_field = f"{investor}5d"
 
+    turnover_matches = [it for it in base_items if it["tradeValue"] > 0]
     inst_matches = [it for it in base_items if it[streak_field] >= min_streak]
+    trust_first_matches = [it for it in base_items if it["isTrustFirstBuy"]]
     vol_matches = [it for it in base_items if it["volumeRatio"] >= min_vol_ratio]
     co_buy_matches = [it for it in base_items if it["foreignToday"] > 0 and it["trustToday"] > 0]
     resonance_matches = [
@@ -1272,10 +1392,27 @@ def get_screener(
         for it in base_items
         if it["volumeRatio"] >= max(1.5, min_vol_ratio - 0.2) and it["totalToday"] > 0
     ]
-    turnover_matches = [it for it in base_items if it["tradeValue"] > 0]
+    rs_matches = [it for it in base_items if it["rs5d"] is not None and it["rs5d"] >= 3.0]
+    value_div_matches = [
+        it
+        for it in base_items
+        if it["pe"] is not None
+        and 0 < it["pe"] <= 15.0
+        and it["dividendYield"] is not None
+        and it["dividendYield"] >= 4.0
+        and it["total5d"] > 0
+    ]
 
-    if strategy == "institutional":
+    if strategy == "turnover":
+        filtered = sorted(turnover_matches, key=lambda x: x["tradeValue"], reverse=True)
+    elif strategy == "institutional":
         filtered = sorted(inst_matches, key=lambda x: (x[streak_field], x[sum_field]), reverse=True)
+    elif strategy == "trust_first":
+        filtered = sorted(
+            trust_first_matches,
+            key=lambda x: (x["trustTodayValueWan"], x["trustToday"]),
+            reverse=True,
+        )
     elif strategy == "volume":
         filtered = sorted(vol_matches, key=lambda x: (x["volumeRatio"], x["volume"]), reverse=True)
     elif strategy == "co_buy":
@@ -1284,12 +1421,22 @@ def get_screener(
             key=lambda x: (x["foreignToday"] + x["trustToday"], x["total5d"]),
             reverse=True,
         )
-    elif strategy == "turnover":
-        filtered = sorted(turnover_matches, key=lambda x: x["tradeValue"], reverse=True)
+    elif strategy == "rs_leader":
+        filtered = sorted(
+            rs_matches,
+            key=lambda x: (x["rs5d"] or -999, x["volumeRatio"]),
+            reverse=True,
+        )
+    elif strategy == "value_div":
+        filtered = sorted(
+            value_div_matches,
+            key=lambda x: (x["dividendYield"] or 0, x["total5d"]),
+            reverse=True,
+        )
     else:
         filtered = sorted(
             resonance_matches,
-            key=lambda x: (x["volumeRatio"], x["totalToday"]),
+            key=lambda x: (x["volumeRatio"], x["instBuyPct"]),
             reverse=True,
         )
 
@@ -1297,13 +1444,17 @@ def get_screener(
         "asOfDate": universe["asOfDate"],
         "tradingDays": universe["tradingDays"],
         "totalScanned": universe["totalScanned"],
+        "marketReturn5d": universe["marketReturn5d"],
         "strategy": strategy,
         "counts": {
+            "turnover": min(len(turnover_matches), limit),
             "institutional": len(inst_matches),
+            "trust_first": len(trust_first_matches),
             "volume": len(vol_matches),
             "co_buy": len(co_buy_matches),
             "resonance": len(resonance_matches),
-            "turnover": min(len(turnover_matches), limit),
+            "rs_leader": len(rs_matches),
+            "value_div": len(value_div_matches),
         },
         "results": filtered[:limit],
     }

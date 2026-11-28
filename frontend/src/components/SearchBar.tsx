@@ -56,7 +56,7 @@ export function SearchBar({ currentGroupName, existingSymbols, onAdd }: SearchBa
   }
 
   return (
-    <div ref={containerRef} className="relative w-full sm:w-72 md:w-80">
+    <div ref={containerRef} className="relative w-full lg:w-64 xl:w-72">
       <div className="relative flex items-center">
         <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 pointer-events-none" />
         <input

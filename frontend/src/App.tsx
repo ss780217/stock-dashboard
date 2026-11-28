@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowUpDown, BarChart3, Layers, Radio, RefreshCw, Sparkles } from 'lucide-react'
+import { Activity, BarChart3, Layers, Radio, RefreshCw, Sparkles } from 'lucide-react'
 import {
   fetchChips,
   fetchHistory,
@@ -44,7 +44,6 @@ const DEFAULT_GROUPS: WatchlistGroup[] = [
 ]
 
 const STORAGE_GROUPS_KEY = 'stockpulse_tw_groups_v1'
-const STORAGE_COLOR_KEY = 'stockpulse_color_mode_v1'
 
 function loadGroups(): WatchlistGroup[] {
   try {
@@ -59,20 +58,10 @@ function loadGroups(): WatchlistGroup[] {
   return DEFAULT_GROUPS
 }
 
-function loadColorMode(): ColorMode {
-  try {
-    const raw = localStorage.getItem(STORAGE_COLOR_KEY)
-    if (raw === 'tw' || raw === 'us') return raw
-  } catch {
-    // ignore
-  }
-  return 'tw'
-}
-
 export default function App() {
   const [groups, setGroups] = useState<WatchlistGroup[]>(loadGroups)
   const [activeGroupId, setActiveGroupId] = useState<string>('ALL')
-  const [colorMode, setColorMode] = useState<ColorMode>(loadColorMode)
+  const colorMode: ColorMode = 'tw'
 
   const [indices, setIndices] = useState<StockQuote[]>([])
   const [indicesLoading, setIndicesLoading] = useState(true)
@@ -132,10 +121,6 @@ export default function App() {
       console.error('Failed to save watchlist to server:', err)
     })
   }, [groups])
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_COLOR_KEY, colorMode)
-  }, [colorMode])
 
   // All unique symbols across all groups
   const allSymbols = useMemo(() => {
@@ -388,22 +373,22 @@ export default function App() {
     <div className="min-h-screen bg-[#0b0e11] text-[#eaecef] pb-8">
       {/* Top Navbar */}
       <header className="sticky top-0 z-40 bg-[#0b0e11]/95 backdrop-blur border-b border-[#1e2433]">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-md bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-md bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center shrink-0">
                 <Activity className="w-4 h-4 text-slate-950 stroke-[2.5]" />
               </div>
-              <span className="font-bold text-sm sm:text-base tracking-tight text-white">
+              <span className="font-bold text-sm sm:text-base tracking-tight text-white whitespace-nowrap shrink-0">
                 StockPulse <span className="text-sky-400">TW</span>
               </span>
-              <span className="hidden md:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+              <span className="hidden xl:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 whitespace-nowrap shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 TWSE 即時連線
               </span>
 
               {/* Primary Page Navigation: 看盤 / 即時選股 / 盤後選股 */}
-              <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936]">
+              <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936] shrink-0">
                 <button
                   type="button"
                   onClick={() => setActivePage('dashboard')}
@@ -443,44 +428,35 @@ export default function App() {
               </nav>
             </div>
 
-            {/* Mobile compact actions */}
-            <div className="flex sm:hidden items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setColorMode((m) => (m === 'tw' ? 'us' : 'tw'))}
-                className="px-2 py-1 text-[11px] font-medium rounded bg-[#131722] border border-[#2a3142] text-slate-300"
-              >
-                {colorMode === 'tw' ? '紅漲綠跌' : '綠漲紅跌'}
-              </button>
-              <button
-                type="button"
-                onClick={() => loadMarketData(allSymbols, true)}
-                disabled={refreshing}
-                aria-label="重新整理"
-                className="p-1.5 rounded bg-[#131722] border border-[#2a3142] text-slate-300"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
-              </button>
-            </div>
+            {/* Narrow/Medium (<1024px) right-aligned refresh button */}
+            <button
+              type="button"
+              onClick={() => loadMarketData(allSymbols, true)}
+              disabled={refreshing}
+              aria-label="重新整理"
+              className="lg:hidden flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#131722] border border-[#2a3142] text-slate-300 hover:border-sky-500/60 cursor-pointer shrink-0 tabular-nums"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
+              <span className="hidden sm:inline">
+                {lastUpdated
+                  ? lastUpdated.toLocaleTimeString('zh-TW', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })
+                  : '更新'}
+              </span>
+            </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 w-full lg:w-auto">
             <SearchBar
               currentGroupName={activeGroupName}
               existingSymbols={allSymbols}
               onAdd={handleAddSymbol}
             />
 
-            <div className="hidden sm:flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setColorMode((m) => (m === 'tw' ? 'us' : 'tw'))}
-                className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#131722] border border-[#2a3142] text-slate-300 hover:border-slate-500 cursor-pointer shrink-0"
-              >
-                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
-                {colorMode === 'tw' ? '紅漲綠跌' : '綠漲紅跌'}
-              </button>
-
+            <div className="hidden lg:flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => loadMarketData(allSymbols, true)}

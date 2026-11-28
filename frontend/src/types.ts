@@ -129,7 +129,15 @@ export interface WatchlistGroup {
   symbols: string[]
 }
 
-export type ScreenerStrategy = 'institutional' | 'volume' | 'co_buy' | 'resonance' | 'turnover'
+export type ScreenerStrategy =
+  | 'turnover'
+  | 'institutional'
+  | 'trust_first'
+  | 'volume'
+  | 'co_buy'
+  | 'resonance'
+  | 'rs_leader'
+  | 'value_div'
 export type ScreenerInvestor = 'total' | 'foreign' | 'trust'
 
 export interface ScreenerItem {
@@ -156,12 +164,23 @@ export interface ScreenerItem {
   foreignStreak: number
   trustStreak: number
   totalStreak: number
+  instBuyPct: number
+  trustBuyPct: number
+  trustTodayValueWan: number
+  isTrustFirstBuy: boolean
+  return5d: number | null
+  rs5d: number | null
+  pe: number | null
+  dividendYield: number | null
+  pb: number | null
+  whaleOver400Pct: number | null
 }
 
 export interface ScreenerResponse {
   asOfDate: string
   tradingDays: string[]
   totalScanned: number
+  marketReturn5d: number | null
   strategy: ScreenerStrategy
   counts: Record<ScreenerStrategy, number>
   results: ScreenerItem[]
