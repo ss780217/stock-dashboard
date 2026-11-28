@@ -3,30 +3,21 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  Award,
-  Banknote,
   Calendar,
   Check,
-  Flame,
   History,
   Loader2,
   Plus,
   RefreshCw,
-  Rocket,
   RotateCcw,
-  ShieldCheck,
   Sparkles,
   Target,
   TrendingDown,
-  TrendingUp,
   Trophy,
-  Users,
-  Zap,
 } from 'lucide-react'
 import { fetchScreener } from '../api'
 import type {
   ColorMode,
-  ScreenerInvestor,
   ScreenerItem,
   ScreenerResponse,
   ScreenerStrategy,
@@ -60,42 +51,42 @@ const QUANT_COMBO_TABS: {
   guide: TooltipGuide
 }[] = [
   {
-    key: 'triple_oversold',
-    label: '三重超賣反彈',
-    winBadge: '5日勝率 61.5%',
-    desc: '布林觸下軌 ＋ RSI(14)<35 ＋ KD(K<20) 三重超賣共振，短線 3～5 日快打反彈',
-    icon: Target,
-    guide: {
-      title: '三重超賣反彈（1年期回測 5日勝率 61.5% / 均報 +4.50%）',
-      formula: '收盤觸及布林下軌(20,2) ＋ RSI(14) < 35 ＋ KD(9,3,3) K值 < 20（掃描前 200 大主流股）。',
-      meaning: '樣本內 61.2% → 樣本外 61.8% 零衰減，代表短線賣壓已達極限、反彈機率高。',
-      usage: '屬於 3～5 天短線反彈策略，見反彈獲利就分批收割，不宜長抱。',
-    },
-  },
-  {
-    key: 'oversold_inst',
-    label: '超跌法人低接',
-    winBadge: '5日勝率 63.8%',
-    desc: '連跌 ≥ 3 日（5日跌 ≥ 5%）且近 2 日三大法人逆勢買超，抓散戶砍、法人撿的錯殺股',
-    icon: TrendingDown,
-    guide: {
-      title: '超跌法人低接（回測 5日勝率 63.8% / 均報 +2.32%）',
-      formula: '連續下跌 ≥ 3 個交易日、近 5 日跌幅 ≤ -5%，且近 2 日三大法人合計逆勢買超 > 0。',
-      meaning: '空頭或修正盤中極度抗跌，散戶停損殺低時法人趁機低接吸收籌碼。',
-      usage: '適合在震盪或回檔盤中逢低布局 3～5 日反彈波段。',
-    },
-  },
-  {
-    key: 'squeeze_breakout',
-    label: '壓縮突破主升段',
-    winBadge: '10日勝率 60.6%',
-    desc: '布林帶寬壓縮(<12%)後帶量(≥1.5x)突破上軌且創 20 日新高，大盤站上 MA20 時最強',
+    key: 'margin_triple_buy',
+    label: '三維極致抄底',
+    winBadge: '5日勝率 73.3%',
+    desc: '融資單日急減(<-5%且≥200張) ＋ 法人近2日買超 ＋ KD超賣(K<25)，散戶籌碼×法人×技術三維共振',
     icon: Trophy,
     guide: {
-      title: '壓縮突破主升段（1年期回測 10日勝率 60.6% / 均報 +3.09%）',
-      formula: '前一日布林帶寬 < 12%（整理壓縮）＋ 今日帶量(≥1.5x)突破布林上軌 ＋ 創近 20 日新高。',
-      meaning: '唯一 10 日勝率比 5 日更高的真波段主升段策略，避開已漲多的假突破。',
-      usage: '搭配上方「大盤站上 MA20（多頭）」燈號使用效果最佳，適合抱 5～10 日波段。',
+      title: '三維極致抄底（v1.0 1年期回測 5日淨勝率 73.3% / 淨均報 +7.06%）',
+      formula: '融資單日減少 ≥ 5% 且 ≥ 200 張 ＋ 近 2 日三大法人合計買超 > 0 ＋ KD(9,3,3) K值 < 25。',
+      meaning: '樣本內 65.5% → 樣本外 76.4%（n=101），散戶融資斷頭殺出時法人逆勢接手，勝率與報酬最高。',
+      usage: '觸發次數最精準，屬於 5 日波段抄底王牌訊號。',
+    },
+  },
+  {
+    key: 'margin_inst_buy',
+    label: '資減法人低接',
+    winBadge: '5日勝率 68.4%',
+    desc: '融資連減 ≥ 3 日 ＋ 法人近5日累計買超 ＋ KD超賣(K<25)，籌碼沉澱完畢且法人持續吸收',
+    icon: Target,
+    guide: {
+      title: '資減法人低接（v1.0 1年期回測 5日淨勝率 68.4% / 淨均報 +5.42%）',
+      formula: '融資餘額連續減少 ≥ 3 個交易日 ＋ 近 5 日三大法人累計買超 > 0 ＋ KD(9,3,3) K值 < 25。',
+      meaning: '樣本內 63.4% → 樣本外 73.7%（n=158），散戶退場、法人吸籌的穩健低接結構。',
+      usage: '多頭盤 (58.9%) 與空頭盤 (73.5%) 皆顯著打敗大盤基準，適合 5 日波段布局。',
+    },
+  },
+  {
+    key: 'margin_flush_oversold',
+    label: '融資斷頭超賣',
+    winBadge: '5日勝率 66.5%',
+    desc: '融資單日急減(<-5%且≥200張) ＋ KD超賣(K<25)，多頭(63.3%)與空頭(67.6%)雙盤零衰減',
+    icon: TrendingDown,
+    guide: {
+      title: '融資斷頭超賣（v1.0 1年期回測 5日淨勝率 66.5% / 淨均報 +4.62%）',
+      formula: '融資單日減少 ≥ 5% 且 ≥ 200 張 ＋ KD(9,3,3) K值 < 25。',
+      meaning: '樣本內 66.1% → 樣本外 66.7%（n=346），多頭盤 63.3%、空頭盤 67.6%，全天候不挑盤勢。',
+      usage: '樣本數最充足且表現最穩定，抓散戶停損洗淨後的 5 日反彈波段。',
     },
   },
 ]
@@ -109,152 +100,47 @@ const BEARISH_COMBO_TABS: {
   guide: TooltipGuide
 }[] = [
   {
-    key: 'div_overbought',
-    label: '高檔量價背離',
-    dropBadge: '5日跌率 70.1%',
-    desc: 'KD(K>80) 高檔超買但 OBV 能量潮跌破 10 日均線，主力邊拉邊出貨、5日平均 -3.15%',
+    key: 'high_margin_surge',
+    label: '高融資急漲避雷',
+    dropBadge: '5日跌率 63.2%',
+    desc: '融資使用率 > 40% 且近 5 日急漲 ≥ +8%，散戶槓桿過重極易回檔（5日均 -2.75%）',
     icon: AlertTriangle,
     guide: {
-      title: '高檔量價背離（1年期回測 5日跌率 70.1% / 均 -3.15%）',
-      formula: 'KD(9,3,3) K值 > 80（高檔超買）＋ OBV 能量潮 < OBV 10日均線（量能背離轉弱）。',
-      meaning: '樣本內 63.6% → 樣本外 84.6%，上漲量縮、下跌出量，扣成本做空淨勝率達 64.6%。',
-      usage: '手上有持股時可作為獲利了結／減碼警訊，或切忌追高，亦可供反向操作參考。',
-    },
-  },
-  {
-    key: 'up3_upper_shadow',
-    label: '連漲爆量避雷針',
-    dropBadge: '5日跌率 61.8%',
-    desc: '連漲 ≥ 3 日後爆量(≥1.8x)留長上影線(>2%)，高檔賣壓湧現、遇大盤修正跌率飆至 69.4%',
-    icon: TrendingDown,
-    guide: {
-      title: '連漲爆量避雷針（1年期回測 5日跌率 61.8% / 均 -1.47%）',
-      formula: '連續收漲 ≥ 3 個交易日 ＋ 當日量比 ≥ 1.8x ＋ 上影線長度 > 收盤價 2%。',
-      meaning: '樣本內 59.6% → 樣本外 68.2%；若同時處於「大盤修正」跌率高達 69.4%（均 -6.71%）。',
-      usage: '典型高檔出貨避雷針訊號，短線容易拉回整理，避免隔日開高追買。',
+      title: '高融資急漲避雷（v1.0 1年期回測 5日跌率 63.2% / 均 -2.75%）',
+      formula: '融資使用率（融資餘額 ÷ 限額）≥ 40% ＋ 近 5 個交易日漲幅 ≥ +8%。',
+      meaning: '樣本內 63.4% → 樣本外 61.9%（n=247）；連多頭盤下跌率都高達 62.4%（空頭盤 71.4%）。',
+      usage: '籌碼塞滿散戶融資又短期急拉，切忌追高，有持股可分批獲利了結。',
     },
   },
   {
     key: 'bear_mkt_up3',
     label: '弱勢盤連漲誘多',
-    dropBadge: '5日跌率 62.7%',
-    desc: '大盤跌破 MA20 修正期間，個股逆勢連漲 ≥ 3 日，補跌與隔日出貨風險高（5日均 -3.60%）',
-    icon: AlertTriangle,
+    dropBadge: '5日跌率 61.1%',
+    desc: '大盤跌破 MA20 修正期間，個股逆勢連漲 ≥ 3 日，2年期驗證 5日跌率 61.1%（均 -2.22%）',
+    icon: TrendingDown,
     guide: {
-      title: '弱勢盤連漲誘多（1年期回測 5日跌率 62.7% / 均 -3.60%）',
+      title: '弱勢盤連漲誘多（v1.0 2年期回測 5日跌率 61.1% / 均 -2.22%）',
       formula: '加權指數收盤 < MA20（大盤修正）＋ 個股連續上漲 ≥ 3 個交易日。',
-      meaning: '樣本內 55.0% → 樣本外 74.7%，弱勢盤中逆勢連漲股常成為資金最後提款機。',
+      meaning: '2年期樣本內 59.2% → 樣本外 63.5%（n=1,366），扣成本做空淨勝率 56.9%。',
       usage: '僅在大盤跌破月線時觸發；多頭盤為 0 檔屬正常現象，提醒弱勢盤勿追連漲股。',
     },
   },
-]
-
-const BEARISH_STRATEGY_SET = new Set<ScreenerStrategy>(['div_overbought', 'up3_upper_shadow', 'bear_mkt_up3'])
-
-const STRATEGY_TABS: {
-  key: ScreenerStrategy
-  label: string
-  desc: string
-  icon: typeof TrendingUp
-  guide: TooltipGuide
-}[] = [
   {
-    key: 'turnover',
-    label: '成交值排行',
-    desc: '依當日成交金額（億元）由高到低排序，掌握市場主流資金流向',
-    icon: Banknote,
+    key: 'div_overbought',
+    label: '高檔量價背離',
+    dropBadge: '5日跌率 59.2%',
+    desc: 'KD(K>80) 高檔超買但 OBV 能量潮跌破 10 日線，2年期多空雙盤皆領先基準 +10%（均 -1.51%）',
+    icon: AlertTriangle,
     guide: {
-      title: '成交值排行（億元）',
-      formula: '證交所官方每日個股總成交金額（換算為億元）由高到低排序。',
-      meaning: '成交值越高代表大資金與法人越聚焦，是最直接的市場主戰場指標。',
-      usage: '每天盤後掃一眼前 20 名，搭配「漲跌幅」與「近5日法人」確認資金正在加碼還是撤出。',
-    },
-  },
-  {
-    key: 'institutional',
-    label: '法人連買',
-    desc: '近 6 個交易日內連續買超，依連買天數與累計買超張數排序',
-    icon: TrendingUp,
-    guide: {
-      title: '法人連續買超',
-      formula: '從最新交易日往前計算外資 / 投信 / 三大法人連續買超 (>0) 天數，並累計近 5 日買超張數。',
-      meaning: '法人通常分批建倉，連買 3～6 天代表波段籌碼持續進駐。',
-      usage: '可切到「投信」找中小型作帳／認養股，並參考「買超占量%」確認法人鎖碼力道。',
-    },
-  },
-  {
-    key: 'trust_first',
-    label: '投信首買',
-    desc: '前 4 日投信未買或賣超，今日突然轉為買超點火（≥200張或≥2千萬）',
-    icon: Rocket,
-    guide: {
-      title: '投信首買（由賣轉買點火）',
-      formula: '昨日投信 ≤ 0 且前 4 日累計 ≤ 0，今日投信轉買超（≥ 200 張或買超金額 ≥ 2,000 萬）。',
-      meaning: '相較已連買多日的高位股，投信第一天進場往往是研究員剛訪查完、開始建倉的起漲訊號。',
-      usage: '優先挑「投信買超金額大、占日量%高、且剛收紅站上均線」的標的。',
-    },
-  },
-  {
-    key: 'volume',
-    label: '突發爆量',
-    desc: '當日成交量相較前 5 日均量明顯放大（量比放大），依量比排序',
-    icon: Flame,
-    guide: {
-      title: '突發爆量（盤後）',
-      formula: '量比 = 最新交易日成交張數 ÷ 前 5 個交易日平均成交張數。',
-      meaning: '量比 ≥ 2.0x 代表今天成交量是過去一週平均的 2 倍以上，籌碼出現重大換手。',
-      usage: '可開啟「只看收紅」濾掉爆量長黑出貨，專注找帶量上漲的突破股。',
-    },
-  },
-  {
-    key: 'co_buy',
-    label: '土洋合買',
-    desc: '外資與投信當日同步買超，依土洋合計買超張數排序',
-    icon: Users,
-    guide: {
-      title: '土洋合買（外資＋投信同買）',
-      formula: '篩選當日「外資買超 > 0」且「投信買超 > 0」的個股，依兩者合計買超張數排序。',
-      meaning: '外資與本土投信看多方向一致，籌碼共識度高、較不容易出現你買我丟的對作。',
-      usage: '特別適合挑選具波段延續性的強勢股，可再點進個股看 K 線位置與大戶持股。',
-    },
-  },
-  {
-    key: 'resonance',
-    label: '爆量＋法人齊買',
-    desc: '量能顯著放大且三大法人同步買超之量價籌碼共振股',
-    icon: Zap,
-    guide: {
-      title: '爆量＋法人齊買（量價籌碼共振）',
-      formula: '同時符合「量比放大（預設 ≥ 1.8x）」且「當日三大法人合計買超 > 0」。',
-      meaning: '過濾掉純散戶當沖爆量，鎖定「有量且是法人真金白銀買進」的焦點強勢股。',
-      usage: '適合做為每日盤後最精簡的重點觀察名單，點進 K 線與籌碼頁確認趨勢即可。',
-    },
-  },
-  {
-    key: 'rs_leader',
-    label: '強於大盤 RS',
-    desc: '近 5 個交易日漲幅大幅領先加權指數（超額報酬 ≥ +3%）',
-    icon: Award,
-    guide: {
-      title: '相對強度 RS（強於大盤）',
-      formula: 'RS = 個股近 5 日漲跌幅 − 加權指數同期近 5 日漲跌幅（篩選 RS ≥ +3%）。',
-      meaning: '大盤盤整或回檔時仍逆勢創高、或大盤漲時噴更兇的領頭羊，台股動能回測長期有效。',
-      usage: '搭配「近5日法人買超 > 0」與「大戶持股%高」，最容易抓到強者恆強的主流波段股。',
-    },
-  },
-  {
-    key: 'value_div',
-    label: '低估值高息',
-    desc: '本益比 PE ≤ 15、殖利率 ≥ 4% 且近 5 日法人買超之防禦價值股',
-    icon: ShieldCheck,
-    guide: {
-      title: '低估值高息＋法人買',
-      formula: '證交所官方 BWIBBU_ALL：0 < 本益比 PE ≤ 15、殖利率 ≥ 4%，且近 5 日三大法人買超 > 0。',
-      meaning: '兼具低評價、高配息保護與法人進場啟動訊號，避開只便宜但沒人買的價值陷阱。',
-      usage: '適合震盪盤布局穩健波段或存股加碼點，點進籌碼頁可再確認集保大戶是否集中。',
+      title: '高檔量價背離（v1.0 2年期回測 5日跌率 59.2% / 均 -1.51%）',
+      formula: 'KD(9,3,3) K值 > 80（高檔超買）＋ OBV 能量潮 < OBV 10日均線（量能背離轉弱）。',
+      meaning: '2年期樣本內 55.4% → 樣本外 65.7%（n=277），多頭盤 57.9% / 空頭盤 64.3%，雙盤皆高於基準 +10%～+13%。',
+      usage: '主力邊拉邊出貨的經典背離訊號，適合持股減碼警訊或反向觀察。',
     },
   },
 ]
+
+const BEARISH_STRATEGY_SET = new Set<ScreenerStrategy>(['high_margin_surge', 'bear_mkt_up3', 'div_overbought'])
 
 export function ScreenerPanel({
   colorMode,
@@ -265,10 +151,7 @@ export function ScreenerPanel({
   const colors = getTrendColors(colorMode)
   const existingSet = useMemo(() => new Set(existingSymbols.map((s) => s.toUpperCase())), [existingSymbols])
 
-  const [strategy, setStrategy] = useState<ScreenerStrategy>('turnover')
-  const [investor, setInvestor] = useState<ScreenerInvestor>('total')
-  const [minStreak, setMinStreak] = useState<number>(3)
-  const [minVolRatio, setMinVolRatio] = useState<number>(2.0)
+  const [strategy, setStrategy] = useState<ScreenerStrategy>('margin_flush_oversold')
   const [minVolume, setMinVolume] = useState<number>(1000)
   const [excludeEtf, setExcludeEtf] = useState<boolean>(true)
   const [onlyUp, setOnlyUp] = useState<boolean>(false)
@@ -295,9 +178,9 @@ export function ScreenerPanel({
       try {
         const res = await fetchScreener({
           strategy,
-          investor,
-          minStreak,
-          minVolRatio,
+          investor: 'total',
+          minStreak: 3,
+          minVolRatio: 2.0,
           minVolume,
           excludeEtf,
           onlyUp,
@@ -316,7 +199,7 @@ export function ScreenerPanel({
         }
       }
     },
-    [strategy, investor, minStreak, minVolRatio, minVolume, excludeEtf, onlyUp, asOfDate]
+    [strategy, minVolume, excludeEtf, onlyUp, asOfDate]
   )
 
   useEffect(() => {
@@ -339,36 +222,17 @@ export function ScreenerPanel({
     }
   }
 
-  const getStreak = useCallback(
-    (item: ScreenerItem) => {
-      if (investor === 'foreign') return item.foreignStreak
-      if (investor === 'trust') return item.trustStreak
-      return item.totalStreak
-    },
-    [investor]
-  )
+  const getStreak = useCallback((item: ScreenerItem) => item.totalStreak, [])
 
-  const getInst5d = useCallback(
-    (item: ScreenerItem) => {
-      if (investor === 'foreign') return item.foreign5d
-      if (investor === 'trust') return item.trust5d
-      return item.total5d
-    },
-    [investor]
-  )
+  const getInst5d = useCallback((item: ScreenerItem) => item.total5d, [])
 
   const getPrimarySortVal = useCallback(
     (item: ScreenerItem) => {
-      if (strategy === 'triple_oversold') return -(item.rsi14 ?? 999)
-      if (strategy === 'oversold_inst') return item.downStreak * 100 - (item.return5d ?? 0)
-      if (strategy === 'squeeze_breakout') return -(item.bbWidth ?? 999)
+      if (strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold') return -(item.marginChgPct ?? 0)
+      if (strategy === 'margin_inst_buy') return (item.marginDownStreak ?? 0) * 100 - (item.kVal ?? 99)
+      if (strategy === 'high_margin_surge') return item.marginUtilPct ?? -Infinity
       if (strategy === 'div_overbought') return item.kVal ?? -Infinity
-      if (strategy === 'up3_upper_shadow') return item.upperShadowPct ?? -Infinity
       if (strategy === 'bear_mkt_up3') return item.upStreak * 100 + (item.return5d ?? 0)
-      if (strategy === 'value_div') return item.dividendYield ?? -Infinity
-      if (strategy === 'rs_leader') return item.rs5d ?? -Infinity
-      if (strategy === 'trust_first') return item.trustTodayValueWan
-      if (strategy === 'co_buy') return item.foreignToday + item.trustToday
       return getStreak(item) * 1000 + item.instBuyPct
     },
     [strategy, getStreak]
@@ -376,10 +240,7 @@ export function ScreenerPanel({
 
   const getSecondarySortVal = useCallback(
     (item: ScreenerItem) => {
-      if (strategy === 'oversold_inst') return item.total2d
-      if (strategy === 'co_buy') return item.foreignToday + item.trustToday
-      if (strategy === 'trust_first') return item.trustBuyPct
-      if (strategy === 'value_div') return item.total5d
+      if (strategy === 'margin_triple_buy') return item.total2d
       return getInst5d(item)
     },
     [strategy, getInst5d]
@@ -422,34 +283,34 @@ export function ScreenerPanel({
     return sortAsc ? <ArrowUp className="w-3 h-3 inline ml-0.5" /> : <ArrowDown className="w-3 h-3 inline ml-0.5" />
   }
 
-  const allTabs = [...QUANT_COMBO_TABS, ...BEARISH_COMBO_TABS, ...STRATEGY_TABS]
-  const activeMeta = allTabs.find((t) => t.key === strategy) ?? STRATEGY_TABS[0]
+  const allTabs = [...QUANT_COMBO_TABS, ...BEARISH_COMBO_TABS]
+  const activeMeta = allTabs.find((t) => t.key === strategy) ?? QUANT_COMBO_TABS[0]
   const isBearishStrategy = BEARISH_STRATEGY_SET.has(strategy)
-  const investorLabel = investor === 'foreign' ? '外資' : investor === 'trust' ? '投信' : '三大法人'
+  const investorLabel = '三大法人'
 
   const primaryColMeta: { label: string; guide: TooltipGuide } =
-    strategy === 'triple_oversold'
+    strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
       ? {
-          label: 'RSI14 / KD-K',
+          label: '融資急減 / KD-K',
           guide: {
-            title: 'RSI(14) 與 KD(9,3,3) K值',
-            text: '數值越低代表超賣越嚴重，同時觸及布林下軌時短線 5 日反彈勝率達 61.5%。',
+            title: '當日融資減幅與 KD(9,3,3) K值',
+            text: '上方為當日融資張數與減幅（≤-5%且≥200張代表散戶停損洗淨）；下方為超賣 K 值（<25）。',
           },
         }
-      : strategy === 'oversold_inst'
+      : strategy === 'margin_inst_buy'
         ? {
-            label: '連跌 / 5日跌幅',
+            label: '資連減 / KD-K',
             guide: {
-              title: '連跌天數與近 5 日跌幅',
-              text: '顯示連續下跌天數與 5 日累計跌幅，搭配右側近 2 日法人逆勢買超確認低接力道。',
+              title: '融資連減天數與 KD(9,3,3) K值',
+              text: '上方為融資連續減少天數（≥3日）；下方為超賣 K 值（<25），搭配右側近 5 日法人買超。',
             },
           }
-        : strategy === 'squeeze_breakout'
+        : strategy === 'high_margin_surge'
           ? {
-              label: '布林帶寬 / 突破',
+              label: '融資使用率 / 5日',
               guide: {
-                title: '布林通道帶寬 %',
-                text: '帶寬 < 12% 代表盤整壓縮完成，帶量突破上軌並創 20 日新高具 10 日波段動能。',
+                title: '融資使用率 % 與近 5 日漲幅',
+                text: '融資使用率 ≥ 40% 代表散戶槓桿擁擠，短期再急漲 ≥ 8% 極易引發高檔獲利了結回檔。',
               },
             }
           : strategy === 'div_overbought'
@@ -460,96 +321,30 @@ export function ScreenerPanel({
                   text: 'K值 > 80 處於高檔超買，但 OBV 已跌破 10 日均線，代表上漲量縮、主力邊拉邊出。',
                 },
               }
-            : strategy === 'up3_upper_shadow'
-              ? {
-                  label: '連漲 / 上影%',
-                  guide: {
-                    title: '連漲天數與上影線長度 %',
-                    text: '連漲 3 日以上且爆量留長上影線（>2%），高檔獲利了結賣壓沉重。',
-                  },
-                }
-              : strategy === 'bear_mkt_up3'
-                ? {
-                    label: '連漲 / 5日漲幅',
-                    guide: {
-                      title: '弱勢盤逆勢連漲天數與 5 日漲幅',
-                      text: '大盤處於月線下方修正，個股逆勢連漲 ≥ 3 日，短線補跌風險高。',
-                    },
-                  }
-                : strategy === 'value_div'
-      ? {
-          label: '殖利率 / PE',
-          guide: {
-            title: '殖利率 % / 本益比 PE',
-            text: '來自證交所 BWIBBU_ALL 官方每日估值資料，上方為現金殖利率，下方為本益比 PE。',
-          },
-        }
-      : strategy === 'rs_leader'
-        ? {
-            label: 'RS 勝大盤',
-            guide: {
-              title: '近 5 日相對強度 RS',
-              formula: '個股近 5 日漲跌幅 − 加權指數近 5 日漲跌幅。',
-              meaning: '正值越大代表越領先大盤、多方動能越強。',
-            },
-          }
-        : strategy === 'trust_first'
-          ? {
-              label: '今日投信(張/萬)',
-              guide: {
-                title: '今日投信買超張數與估算金額',
-                text: '上方為今日投信買超張數，下方為換算之買超金額（萬元）。',
-              },
-            }
-          : strategy === 'co_buy'
-            ? {
-                label: '今日外資 / 投信',
-                guide: {
-                  title: '今日外資與投信買超（張）',
-                  text: '列出當日外資與投信個別買超張數，確認雙主力買進力道。',
-                },
-              }
             : {
-                label: '連買 / 占量%',
+                label: '連漲 / 5日漲幅',
                 guide: {
-                  title: '法人連買天數 / 今日買超占成交量 %',
-                  formula: '占量% = 今日三大法人買賣超張數 ÷ 今日總成交張數。',
-                  meaning: '占量% ≥ 10% 代表法人鎖碼吸收力道顯著。',
+                  title: '弱勢盤逆勢連漲天數與 5 日漲幅',
+                  text: '大盤處於月線下方修正，個股逆勢連漲 ≥ 3 日，短線補跌風險高。',
                 },
               }
 
   const secondaryColMeta: { label: string; guide: TooltipGuide } =
-    strategy === 'oversold_inst'
+    strategy === 'margin_triple_buy'
       ? {
           label: '近2日法人 / 大戶%',
           guide: {
-            title: '近 2 日三大法人逆勢買超(張) / 集保大戶%',
-            text: '上方為股價連跌時法人近 2 日逆勢買超張數；下方為集保 ≥400 張大戶持股比例。',
+            title: '近 2 日三大法人累計(張) / 集保大戶%',
+            text: '上方為近 2 個交易日三大法人逆勢買超合計張數；下方為最新一週集保 ≥400 張大戶持股比例。',
           },
         }
-      : strategy === 'co_buy'
-      ? {
-          label: '今日土洋 / 大戶%',
+      : {
+          label: `近5日${investorLabel} / 大戶%`,
           guide: {
-            title: '今日土洋合計(張) / 集保大戶%',
-            text: '上方為外資＋投信今日合計買超張數；下方為最新一週集保 ≥400 張大戶持股比例。',
+            title: `近 5 日${investorLabel}累計(張) / 集保大戶%`,
+            text: '上方為近 5 個交易日累計買賣超張數；下方為最新一週集保 ≥400 張大戶持股比例。',
           },
         }
-      : strategy === 'trust_first'
-        ? {
-            label: '投信占量% / 大戶%',
-            guide: {
-              title: '投信買超占量% / 集保大戶%',
-              text: '上方為今日投信買超占成交量比例；下方為最新一週集保 ≥400 張大戶持股比例。',
-            },
-          }
-        : {
-            label: `近5日${investorLabel} / 大戶%`,
-            guide: {
-              title: `近 5 日${investorLabel}累計(張) / 集保大戶%`,
-              text: '上方為近 5 個交易日累計買賣超張數；下方為最新一週集保 ≥400 張大戶持股比例。',
-            },
-          }
 
   return (
     <div className="space-y-3">
@@ -563,7 +358,7 @@ export function ScreenerPanel({
             <div>
               <h1 className="text-base font-bold text-white leading-tight">盤後選股</h1>
               <p className="text-[11px] text-slate-400">
-                上市全市場盤後掃描（TWSE 三大法人＋價量＋估值＋集保大戶）
+                上市全市場盤後掃描（TWSE 三大法人＋融資融券＋技術面＋大盤多空）
               </p>
             </div>
           </div>
@@ -750,110 +545,9 @@ export function ScreenerPanel({
           </div>
         </div>
 
-        {/* 8 Classic Strategy Tabs (2x4 grid) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          {STRATEGY_TABS.map((tab) => {
-            const Icon = tab.icon
-            const active = strategy === tab.key
-            const count = data?.counts?.[tab.key]
-            return (
-              <InfoTooltip key={tab.key} guide={tab.guide} as="div">
-                <button
-                  type="button"
-                  onClick={() => setStrategy(tab.key)}
-                  className={`w-full text-left rounded-lg px-3 py-2 border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-sky-500/15 border-sky-500/50 text-sky-200'
-                      : 'bg-[#0f131c] border-[#232936] text-slate-300 hover:border-slate-600'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold truncate">
-                      <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
-                      <span className="truncate">{tab.label}</span>
-                    </span>
-                    {count !== undefined && (
-                      <span
-                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 ${
-                          active ? 'bg-sky-500/25 text-sky-200' : 'bg-[#1a2030] text-slate-400'
-                        }`}
-                      >
-                        {count}
-                      </span>
-                    )}
-                  </div>
-                </button>
-              </InfoTooltip>
-            )
-          })}
-        </div>
-
         {/* Sub-filters Bar */}
         <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-[#1e2433] text-xs">
           <div className="flex items-center gap-2 flex-wrap">
-            {strategy === 'institutional' && (
-              <>
-                <div className="flex items-center gap-0.5 bg-[#0b0e11] p-0.5 rounded border border-[#232936]">
-                  {(
-                    [
-                      { key: 'total', label: '三大法人' },
-                      { key: 'foreign', label: '外資' },
-                      { key: 'trust', label: '投信' },
-                    ] as const
-                  ).map((inv) => (
-                    <button
-                      key={inv.key}
-                      type="button"
-                      onClick={() => setInvestor(inv.key)}
-                      className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer ${
-                        investor === inv.key
-                          ? 'bg-sky-500 text-slate-950'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {inv.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-0.5 bg-[#0b0e11] p-0.5 rounded border border-[#232936]">
-                  {[2, 3, 5].map((days) => (
-                    <button
-                      key={days}
-                      type="button"
-                      onClick={() => setMinStreak(days)}
-                      className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer ${
-                        minStreak === days
-                          ? 'bg-amber-500/25 text-amber-300 border border-amber-500/40'
-                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                      }`}
-                    >
-                      連買≥{days}日
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            {(strategy === 'volume' || strategy === 'resonance') && (
-              <div className="flex items-center gap-0.5 bg-[#0b0e11] p-0.5 rounded border border-[#232936]">
-                {[1.5, 2.0, 3.0].map((ratio) => (
-                  <button
-                    key={ratio}
-                    type="button"
-                    onClick={() => setMinVolRatio(ratio)}
-                    className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer ${
-                      minVolRatio === ratio
-                        ? 'bg-amber-500/25 text-amber-300 border border-amber-500/40'
-                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                    }`}
-                  >
-                    量比≥{ratio.toFixed(1)}x
-                  </button>
-                ))}
-              </div>
-            )}
-
             {/* Min Volume */}
             <div className="flex items-center gap-0.5 bg-[#0b0e11] p-0.5 rounded border border-[#232936]">
               {[
@@ -1163,9 +857,7 @@ export function ScreenerPanel({
                       ? colors.downBg
                       : 'bg-slate-800 text-slate-400 border-slate-700'
                   const inWatchlist = existingSet.has(item.symbol.toUpperCase())
-                  const streak = getStreak(item)
                   const inst5d = getInst5d(item)
-                  const coBuyToday = item.foreignToday + item.trustToday
 
                   return (
                     <tr
@@ -1254,28 +946,32 @@ export function ScreenerPanel({
 
                       {/* Dynamic Primary Metric Column */}
                       <td className="py-2 px-2 text-right">
-                        {strategy === 'triple_oversold' ? (
+                        {strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold' ? (
                           <div>
                             <div className="font-semibold text-amber-300">
-                              RSI {item.rsi14 !== null ? item.rsi14.toFixed(1) : '--'}
+                              資 {formatSignedInt(item.marginChg ?? 0)} ({formatSigned(item.marginChgPct ?? 0, '%', 1)})
                             </div>
                             <div className="text-[10px] text-slate-400">
-                              K {item.kVal !== null ? item.kVal.toFixed(1) : '--'}
+                              KD-K {item.kVal !== null ? item.kVal.toFixed(1) : '--'}
                             </div>
                           </div>
-                        ) : strategy === 'oversold_inst' ? (
-                          <div>
-                            <div className="font-semibold text-emerald-300">連跌 {item.downStreak} 日</div>
-                            <div className={`text-[10px] ${colors.downText}`}>
-                              5日 {formatSigned(item.return5d, '%')}
-                            </div>
-                          </div>
-                        ) : strategy === 'squeeze_breakout' ? (
+                        ) : strategy === 'margin_inst_buy' ? (
                           <div>
                             <div className="font-semibold text-amber-300">
-                              帶寬 {item.bbWidth !== null ? `${item.bbWidth.toFixed(1)}%` : '--'}
+                              資連減 {item.marginDownStreak ?? 0} 日
                             </div>
-                            <div className="text-[10px] text-sky-300">創20日新高</div>
+                            <div className="text-[10px] text-slate-400">
+                              KD-K {item.kVal !== null ? item.kVal.toFixed(1) : '--'}
+                            </div>
+                          </div>
+                        ) : strategy === 'high_margin_surge' ? (
+                          <div>
+                            <div className="font-semibold text-emerald-300">
+                              使用率 {(item.marginUtilPct ?? 0).toFixed(1)}%
+                            </div>
+                            <div className={`text-[10px] ${(item.return5d ?? 0) > 0 ? colors.upText : 'text-slate-400'}`}>
+                              5日 {formatSigned(item.return5d, '%')}
+                            </div>
                           </div>
                         ) : strategy === 'div_overbought' ? (
                           <div>
@@ -1284,71 +980,11 @@ export function ScreenerPanel({
                             </div>
                             <div className="text-[10px] text-slate-400">OBV 破10日線</div>
                           </div>
-                        ) : strategy === 'up3_upper_shadow' ? (
-                          <div>
-                            <div className="font-semibold text-emerald-300">連漲 {item.upStreak} 日</div>
-                            <div className="text-[10px] text-amber-300">
-                              上影 {item.upperShadowPct !== null ? `${item.upperShadowPct.toFixed(1)}%` : '--'}
-                            </div>
-                          </div>
-                        ) : strategy === 'bear_mkt_up3' ? (
+                        ) : (
                           <div>
                             <div className="font-semibold text-emerald-300">連漲 {item.upStreak} 日</div>
                             <div className={`text-[10px] ${(item.return5d ?? 0) > 0 ? colors.upText : 'text-slate-400'}`}>
                               5日 {formatSigned(item.return5d, '%')}
-                            </div>
-                          </div>
-                        ) : strategy === 'value_div' ? (
-                          <div>
-                            <div className="font-semibold text-emerald-300">
-                              {item.dividendYield !== null ? `${item.dividendYield.toFixed(2)}%` : '--'}
-                            </div>
-                            <div className="text-[10px] text-slate-400">
-                              PE {item.pe !== null ? item.pe.toFixed(1) : '--'}
-                            </div>
-                          </div>
-                        ) : strategy === 'rs_leader' ? (
-                          <div>
-                            <div className={`font-semibold ${(item.rs5d ?? 0) > 0 ? colors.upText : colors.downText}`}>
-                              {formatSigned(item.rs5d, '%')}
-                            </div>
-                            <div className="text-[10px] text-slate-400">
-                              5日 {formatSigned(item.return5d, '%')}
-                            </div>
-                          </div>
-                        ) : strategy === 'trust_first' ? (
-                          <div>
-                            <div className={`font-semibold ${colors.upText}`}>
-                              {formatSignedInt(item.trustToday)}張
-                            </div>
-                            <div className="text-[10px] text-slate-400">
-                              約 {item.trustTodayValueWan.toLocaleString('en-US')}萬
-                            </div>
-                          </div>
-                        ) : strategy === 'co_buy' ? (
-                          <div className="text-[11px] space-y-0.5">
-                            <div className={colors.upText}>外 {formatSignedInt(item.foreignToday)}</div>
-                            <div className={colors.upText}>投 {formatSignedInt(item.trustToday)}</div>
-                          </div>
-                        ) : (
-                          <div>
-                            {streak > 0 ? (
-                              <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
-                                連買 {streak} 日
-                              </span>
-                            ) : (
-                              <span className="text-slate-500 text-[11px]">--</span>
-                            )}
-                            <div
-                              className={`text-[10px] mt-0.5 ${
-                                item.instBuyPct >= 10
-                                  ? 'text-amber-300 font-semibold'
-                                  : item.instBuyPct > 0
-                                    ? 'text-slate-400'
-                                    : 'text-slate-500'
-                              }`}
-                            >
-                              占量 {formatSigned(item.instBuyPct, '%', 1)}
                             </div>
                           </div>
                         )}
@@ -1356,17 +992,9 @@ export function ScreenerPanel({
 
                       {/* Dynamic Secondary Metric Column + TDCC Whale % */}
                       <td className="py-2 px-2 text-right hidden sm:table-cell">
-                        {strategy === 'oversold_inst' ? (
+                        {strategy === 'margin_triple_buy' ? (
                           <div className={`font-semibold ${item.total2d > 0 ? colors.upText : colors.downText}`}>
                             {formatSignedInt(item.total2d)}
-                          </div>
-                        ) : strategy === 'co_buy' ? (
-                          <div className={`font-semibold ${coBuyToday > 0 ? colors.upText : colors.downText}`}>
-                            {formatSignedInt(coBuyToday)}
-                          </div>
-                        ) : strategy === 'trust_first' ? (
-                          <div className="font-semibold text-amber-300">
-                            {item.trustBuyPct.toFixed(1)}%
                           </div>
                         ) : (
                           <div

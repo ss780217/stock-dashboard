@@ -130,6 +130,10 @@ export interface WatchlistGroup {
 }
 
 export type ScreenerStrategy =
+  | 'margin_triple_buy'
+  | 'margin_inst_buy'
+  | 'margin_flush_oversold'
+  | 'high_margin_surge'
   | 'triple_oversold'
   | 'oversold_inst'
   | 'squeeze_breakout'
@@ -173,6 +177,10 @@ export interface ScreenerItem {
   totalStreak: number
   downStreak: number
   upStreak: number
+  marginChg?: number
+  marginChgPct?: number
+  marginUtilPct?: number
+  marginDownStreak?: number
   instBuyPct: number
   trustBuyPct: number
   trustTodayValueWan: number
@@ -194,6 +202,10 @@ export interface ScreenerItem {
   isDivOverbought: boolean
   isUp3UpperShadow: boolean
   isBearMktUp3: boolean
+  isMarginTripleBuy?: boolean
+  isMarginInstBuy?: boolean
+  isMarginFlushOversold?: boolean
+  isHighMarginSurge?: boolean
   nextDayDate?: string | null
   nextDayReturnPct?: number | null
   after5dReturnPct?: number | null

@@ -1151,8 +1151,42 @@ def _fetch_twse_day_bundle(date_str: str) -> tuple[str, dict[str, dict[str, Any]
                     "changePercent": change_pct,
                 }
 
+            margin_map: dict[str, dict[str, Any]] = {}
+            try:
+                mg_resp = client.get(
+                    "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN",
+                    params={"date": date_str, "selectType": "ALL", "response": "json"},
+                )
+                if mg_resp.status_code == 200:
+                    mg_json = mg_resp.json()
+                    if mg_json.get("stat") == "OK":
+                        tables = mg_json.get("tables") or []
+                        mg_tbl = tables[1] if len(tables) > 1 else (tables[0] if tables else None)
+                        if mg_tbl and mg_tbl.get("data"):
+                            for row in mg_tbl["data"]:
+                                if len(row) < 14:
+                                    continue
+                                code = str(row[0]).strip()
+                                if not code:
+                                    continue
+                                m_prev = round(_parse_twse_num(row[5]) or 0.0)
+                                m_bal = round(_parse_twse_num(row[6]) or 0.0)
+                                m_lim = round(_parse_twse_num(row[7]) or 0.0)
+                                m_chg = m_bal - m_prev
+                                m_chg_pct = round((m_chg / m_prev) * 100.0, 2) if m_prev >= 200 else 0.0
+                                m_util_pct = round((m_bal / m_lim) * 100.0, 1) if m_lim > 0 else 0.0
+                                margin_map[code] = {
+                                    "marginPrev": m_prev,
+                                    "marginBal": m_bal,
+                                    "marginChg": m_chg,
+                                    "marginChgPct": m_chg_pct,
+                                    "marginUtilPct": m_util_pct,
+                                }
+            except Exception:
+                pass
+
             formatted = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
-            return formatted, t86_map, mi_map
+            return formatted, t86_map, mi_map, margin_map
     except Exception:
         return None
 
@@ -1515,7 +1549,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
             candidates.append(cur.strftime("%Y%m%d"))
         cur -= timedelta(days=1)
 
-    valid_days: list[tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = []
+    valid_days: list[tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = []
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_bwibbu = pool.submit(_load_bwibbu_map)
         f_whale = pool.submit(_load_tdcc_over400_map)
@@ -1543,6 +1577,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
     as_of_date = trading_dates[0]
     latest_t86 = valid_days[0][1]
     latest_mi = valid_days[0][2]
+    latest_margin = valid_days[0][3]
     oldest_mi = valid_days[-1][2] if len(valid_days) >= 2 else {}
 
     # Bulk-compute BB/RSI14/KD/20D-High technicals up to as_of_date for top 180 liquid non-ETF stocks
@@ -1566,13 +1601,13 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
         close_p = mi["close"]
 
         vol_today = mi["volume"]
-        prior_vols = [day_mi[code]["volume"] for _, _, day_mi in valid_days[1:] if code in day_mi]
+        prior_vols = [day_mi[code]["volume"] for _, _, day_mi, _ in valid_days[1:] if code in day_mi]
         avg_vol_5 = round(sum(prior_vols) / len(prior_vols)) if prior_vols else 0
         vol_ratio = round(vol_today / avg_vol_5, 2) if avg_vol_5 > 0 else 0.0
 
         def _calc_streak(field: str) -> int:
             streak = 0
-            for _, day_t86, _ in valid_days:
+            for _, day_t86, _, _ in valid_days:
                 rec = day_t86.get(code)
                 if rec and rec[field] > 0:
                     streak += 1
@@ -1593,7 +1628,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 
         # Consecutive down / up days
         down_streak = 0
-        for _, _, day_mi in valid_days:
+        for _, _, day_mi, _ in valid_days:
             rec_m = day_mi.get(code)
             if rec_m and (rec_m.get("change") or 0) < 0:
                 down_streak += 1
@@ -1601,12 +1636,27 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 break
 
         up_streak = 0
-        for _, _, day_mi in valid_days:
+        for _, _, day_mi, _ in valid_days:
             rec_m = day_mi.get(code)
             if rec_m and (rec_m.get("change") or 0) > 0:
                 up_streak += 1
             else:
                 break
+
+        # Consecutive margin decrease days
+        margin_down_streak = 0
+        for _, _, _, day_mg in valid_days:
+            rec_mg = day_mg.get(code)
+            if rec_mg and (rec_mg.get("marginChg") or 0) < 0:
+                margin_down_streak += 1
+            else:
+                break
+
+        mg_info = latest_margin.get(code) or {}
+        margin_bal = int(mg_info.get("marginBal", 0))
+        margin_chg = int(mg_info.get("marginChg", 0))
+        margin_chg_pct = float(mg_info.get("marginChgPct", 0.0))
+        margin_util_pct = float(mg_info.get("marginUtilPct", 0.0))
 
         today_inst = latest_t86.get(code) or {"foreign": 0, "trust": 0, "dealer": 0, "total": 0}
         inst_buy_pct = round((today_inst["total"] / vol_today) * 100.0, 1) if vol_today > 0 else 0.0
@@ -1638,12 +1688,21 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 
         val_info = bwibbu_map.get(code) or {}
         tech_info = tech_map.get(code) or {}
+        k_val_cur = tech_info.get("kVal")
         is_oversold_inst = bool(
             down_streak >= 3 and ret_5d is not None and ret_5d <= -5.0 and total_2d > 0
         )
         is_div_overbought = bool(tech_info.get("isDivOverbought", False))
         is_up3_upper_shadow = bool(up_streak >= 3 and bool(tech_info.get("isUpperShadowSpike", False)))
         is_bear_mkt_up3 = bool(market_above_ma20 is False and up_streak >= 3)
+
+        # Backtest Standard v1.0 certified margin strategies (EXP-006)
+        is_margin_flush = (margin_chg_pct <= -5.0) and (margin_chg <= -200)
+        is_kd_oversold = (k_val_cur is not None) and (k_val_cur < 25.0)
+        is_margin_triple_buy = bool(is_margin_flush and total_2d > 0 and is_kd_oversold)
+        is_margin_inst_buy = bool(margin_down_streak >= 3 and margin_bal >= 300 and total_5d > 0 and is_kd_oversold)
+        is_margin_flush_oversold = bool(is_margin_flush and is_kd_oversold)
+        is_high_margin_surge = bool(margin_util_pct >= 40.0 and ret_5d is not None and ret_5d >= 8.0)
 
         items.append(
             {
@@ -1673,6 +1732,10 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 "totalStreak": total_streak,
                 "downStreak": down_streak,
                 "upStreak": up_streak,
+                "marginChg": margin_chg,
+                "marginChgPct": margin_chg_pct,
+                "marginUtilPct": margin_util_pct,
+                "marginDownStreak": margin_down_streak,
                 "instBuyPct": inst_buy_pct,
                 "trustBuyPct": trust_buy_pct,
                 "trustTodayValueWan": trust_today_val_wan,
@@ -1684,7 +1747,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 "pb": val_info.get("pb"),
                 "whaleOver400Pct": whale_map.get(code),
                 "rsi14": tech_info.get("rsi14"),
-                "kVal": tech_info.get("kVal"),
+                "kVal": k_val_cur,
                 "bbWidth": tech_info.get("bbWidth"),
                 "obvWeak": bool(tech_info.get("obvWeak", False)),
                 "upperShadowPct": tech_info.get("upperShadowPct"),
@@ -1694,6 +1757,10 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 "isDivOverbought": is_div_overbought,
                 "isUp3UpperShadow": is_up3_upper_shadow,
                 "isBearMktUp3": is_bear_mkt_up3,
+                "isMarginTripleBuy": is_margin_triple_buy,
+                "isMarginInstBuy": is_margin_inst_buy,
+                "isMarginFlushOversold": is_margin_flush_oversold,
+                "isHighMarginSurge": is_high_margin_surge,
             }
         )
 
@@ -1712,8 +1779,8 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 @app.get("/api/screener")
 def get_screener(
     strategy: str = Query(
-        "turnover",
-        pattern="^(triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
+        "margin_flush_oversold",
+        pattern="^(margin_triple_buy|margin_inst_buy|margin_flush_oversold|high_margin_surge|triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
     ),
     investor: str = Query("total", pattern="^(total|foreign|trust)$"),
     min_streak: int = Query(3, ge=1, le=6),
@@ -1737,6 +1804,10 @@ def get_screener(
     streak_field = f"{investor}Streak"
     sum_field = f"{investor}5d"
 
+    margin_triple_buy_matches = [it for it in base_items if it["isMarginTripleBuy"]]
+    margin_inst_buy_matches = [it for it in base_items if it["isMarginInstBuy"]]
+    margin_flush_oversold_matches = [it for it in base_items if it["isMarginFlushOversold"]]
+    high_margin_surge_matches = [it for it in base_items if it["isHighMarginSurge"]]
     triple_oversold_matches = [it for it in base_items if it["isTripleOversold"]]
     oversold_inst_matches = [it for it in base_items if it["isOversoldInst"]]
     squeeze_breakout_matches = [it for it in base_items if it["isSqueezeBreakout"]]
@@ -1764,7 +1835,30 @@ def get_screener(
         and it["total5d"] > 0
     ]
 
-    if strategy == "triple_oversold":
+    if strategy == "margin_triple_buy":
+        filtered = sorted(
+            margin_triple_buy_matches,
+            key=lambda x: (x["total2d"], -(x["marginChgPct"] or 0)),
+            reverse=True,
+        )
+    elif strategy == "margin_inst_buy":
+        filtered = sorted(
+            margin_inst_buy_matches,
+            key=lambda x: (x["marginDownStreak"], x["total5d"]),
+            reverse=True,
+        )
+    elif strategy == "margin_flush_oversold":
+        filtered = sorted(
+            margin_flush_oversold_matches,
+            key=lambda x: (x["marginChgPct"] if x["marginChgPct"] is not None else 0, x["kVal"] if x["kVal"] is not None else 999),
+        )
+    elif strategy == "high_margin_surge":
+        filtered = sorted(
+            high_margin_surge_matches,
+            key=lambda x: (x["marginUtilPct"] or 0, x["return5d"] or 0),
+            reverse=True,
+        )
+    elif strategy == "triple_oversold":
         filtered = sorted(
             triple_oversold_matches,
             key=lambda x: (x["rsi14"] if x["rsi14"] is not None else 999, x["kVal"] if x["kVal"] is not None else 999),
@@ -1855,6 +1949,10 @@ def get_screener(
         "marketAboveMa20": universe["marketAboveMa20"],
         "strategy": strategy,
         "counts": {
+            "margin_triple_buy": len(margin_triple_buy_matches),
+            "margin_inst_buy": len(margin_inst_buy_matches),
+            "margin_flush_oversold": len(margin_flush_oversold_matches),
+            "high_margin_surge": len(high_margin_surge_matches),
             "triple_oversold": len(triple_oversold_matches),
             "oversold_inst": len(oversold_inst_matches),
             "squeeze_breakout": len(squeeze_breakout_matches),
