@@ -983,6 +983,221 @@ def _build_intraday_history(sym: str) -> dict[str, Any]:
     return payload
 
 
+def _load_twse_conf_announcements() -> dict[str, list[dict[str, str]]]:
+    """Fetch recent TWSE material announcements (t187ap04_L) filtered for investor conferences (cached 1h)."""
+    cached = _get_cache("twse_conf_ann", SCREENER_TTL)
+    if cached is not None:
+        return cached
+    out: dict[str, list[dict[str, str]]] = {}
+    try:
+        with httpx.Client(timeout=8.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get("https://openapi.twse.com.tw/v1/opendata/t187ap04_L")
+            if resp.status_code == 200:
+                for row in resp.json():
+                    code = str(row.get("公司代號", "")).strip()
+                    subj = str(row.get("主旨 ", row.get("主旨", ""))).strip()
+                    raw_d = str(row.get("發言日期", "")).strip()
+                    if not code or not subj or len(raw_d) != 8:
+                        continue
+                    if "法說" not in subj and "法人說明會" not in subj:
+                        continue
+                    d_fmt = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+                    out.setdefault(code, []).append({"date": d_fmt, "title": subj[:40]})
+        if out:
+            _set_cache("twse_conf_ann", out)
+    except Exception:
+        pass
+    return out
+
+
+def _snap_to_trading_date(target_date: str, sorted_dates: list[str]) -> str | None:
+    """Snap an event date to the same or next available trading day (within 5 calendar days)."""
+    if not sorted_dates:
+        return None
+    for d in sorted_dates:
+        if d >= target_date:
+            try:
+                dt_e = datetime.strptime(target_date, "%Y-%m-%d").date()
+                dt_c = datetime.strptime(d, "%Y-%m-%d").date()
+                if (dt_c - dt_e).days <= 5:
+                    return d
+            except ValueError:
+                pass
+            return None
+    return None
+
+
+def _fetch_stock_events(sym: str, trading_dates: list[str], ticker_obj: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect historical & upcoming stock calendar events (monthly revenue, ex-dividend, earnings/conference)."""
+    if sym.startswith("^") or not trading_dates:
+        return [], []
+
+    code = _bare_code(sym)
+    cache_key = f"tw_stock_events:{code}"
+    cached = _get_cache(cache_key, CHIPS_TTL)
+    if cached is not None:
+        return cached
+
+    last_candle_date = trading_dates[-1]
+    first_candle_date = trading_dates[0]
+    hist_events: list[dict[str, Any]] = []
+    upcoming_events: list[dict[str, Any]] = []
+
+    # 1. Monthly Revenue via FinMind (skip ETFs starting with 00)
+    if not code.startswith("00"):
+        try:
+            start_d = (datetime.now(TW_TZ) - timedelta(days=900)).strftime("%Y-%m-%d")
+            params: dict[str, Any] = {
+                "dataset": "TaiwanStockMonthRevenue",
+                "data_id": code,
+                "start_date": start_d,
+            }
+            if FINMIND_TOKEN:
+                params["token"] = FINMIND_TOKEN
+            resp = httpx.get("https://api.finmindtrade.com/api/v4/data", params=params, timeout=6.0)
+            if resp.status_code == 200:
+                rows = resp.json().get("data") or []
+                rev_by_ym: dict[tuple[int, int], float] = {}
+                for r in rows:
+                    y = _safe_int(r.get("revenue_year"))
+                    m = _safe_int(r.get("revenue_month"))
+                    rv = _safe_float(r.get("revenue"))
+                    if y and m and rv is not None:
+                        rev_by_ym[(y, m)] = rv
+                for r in rows:
+                    y = _safe_int(r.get("revenue_year"))
+                    m = _safe_int(r.get("revenue_month"))
+                    rv = _safe_float(r.get("revenue"))
+                    ann_date = str(r.get("create_time") or "").strip()[:10]
+                    if not (y and m and rv is not None and len(ann_date) == 10):
+                        continue
+                    if ann_date < first_candle_date:
+                        continue
+                    snapped = _snap_to_trading_date(ann_date, trading_dates)
+                    if not snapped:
+                        continue
+                    rev_yi = rv / 1e8
+                    prev_m = (y - 1, 12) if m == 1 else (y, m - 1)
+                    prev_y = (y - 1, m)
+                    mom = ((rv - rev_by_ym[prev_m]) / rev_by_ym[prev_m] * 100.0) if prev_m in rev_by_ym and rev_by_ym[prev_m] > 0 else None
+                    yoy = ((rv - rev_by_ym[prev_y]) / rev_by_ym[prev_y] * 100.0) if prev_y in rev_by_ym and rev_by_ym[prev_y] > 0 else None
+                    parts = [f"{m}月營收 {rev_yi:,.1f}億"]
+                    if mom is not None:
+                        parts.append(f"月{mom:+.1f}%")
+                    if yoy is not None:
+                        parts.append(f"年{yoy:+.1f}%")
+                    hist_events.append(
+                        {
+                            "time": snapped,
+                            "date": ann_date,
+                            "type": "revenue",
+                            "short": "營",
+                            "title": f"{m}月營收公告",
+                            "detail": " · ".join(parts),
+                        }
+                    )
+        except Exception:
+            pass
+
+    # 2. Ex-Dividend dates (historical & upcoming via yfinance)
+    try:
+        divs = ticker_obj.dividends
+        if divs is not None and not divs.empty:
+            for dt_idx, val in divs.items():
+                d_str = dt_idx.strftime("%Y-%m-%d")
+                if d_str < first_candle_date:
+                    continue
+                amt = _safe_float(val)
+                if amt is None or amt <= 0:
+                    continue
+                if d_str > last_candle_date:
+                    upcoming_events.append(
+                        {
+                            "date": d_str,
+                            "type": "dividend",
+                            "short": "息",
+                            "title": "除息日",
+                            "detail": f"現金股利 {amt:.2f} 元",
+                        }
+                    )
+                else:
+                    snapped = _snap_to_trading_date(d_str, trading_dates)
+                    if snapped:
+                        hist_events.append(
+                            {
+                                "time": snapped,
+                                "date": d_str,
+                                "type": "dividend",
+                                "short": f"息{amt:.1f}" if amt >= 1 else "息",
+                                "title": "除息日",
+                                "detail": f"除息 {amt:.2f} 元",
+                            }
+                        )
+    except Exception:
+        pass
+
+    # 3. Upcoming Calendar (Ex-Dividend & Earnings/Conference via yfinance)
+    try:
+        cal = ticker_obj.calendar
+        if isinstance(cal, dict):
+            ex_d = cal.get("Ex-Dividend Date")
+            if ex_d is not None:
+                ex_str = ex_d.strftime("%Y-%m-%d") if hasattr(ex_d, "strftime") else str(ex_d)[:10]
+                if ex_str > last_candle_date and not any(u["type"] == "dividend" and u["date"] == ex_str for u in upcoming_events):
+                    upcoming_events.append(
+                        {
+                            "date": ex_str,
+                            "type": "dividend",
+                            "short": "息",
+                            "title": "預告除息",
+                            "detail": f"{ex_str} 除息日",
+                        }
+                    )
+            earn_dates = cal.get("Earnings Date")
+            if earn_dates:
+                e_list = earn_dates if isinstance(earn_dates, list) else [earn_dates]
+                for ed in e_list[:1]:
+                    ed_str = ed.strftime("%Y-%m-%d") if hasattr(ed, "strftime") else str(ed)[:10]
+                    if ed_str > last_candle_date:
+                        upcoming_events.append(
+                            {
+                                "date": ed_str,
+                                "type": "earnings",
+                                "short": "法",
+                                "title": "預估法說/財報",
+                                "detail": f"{ed_str} 法說會/財報公告",
+                            }
+                        )
+    except Exception:
+        pass
+
+    # 4. Recent TWSE Investor Conference material announcements
+    try:
+        conf_map = _load_twse_conf_announcements()
+        for c_ev in conf_map.get(code, []):
+            d_str = c_ev["date"]
+            snapped = _snap_to_trading_date(d_str, trading_dates)
+            if snapped:
+                hist_events.append(
+                    {
+                        "time": snapped,
+                        "date": d_str,
+                        "type": "conference",
+                        "short": "法",
+                        "title": "法說會公告",
+                        "detail": c_ev["title"],
+                    }
+                )
+    except Exception:
+        pass
+
+    hist_events.sort(key=lambda x: x["time"])
+    upcoming_events.sort(key=lambda x: x["date"])
+    res = (hist_events, upcoming_events)
+    _set_cache(cache_key, res)
+    return res
+
+
 @app.get("/api/history/{symbol}")
 def get_history(
     symbol: str,
@@ -999,10 +1214,12 @@ def get_history(
         return {**base, "range": range, "initialBars": initial_bars}
 
     # Fetch up to 5 years of daily history so zooming out / panning left reveals older bars seamlessly
-    df = yf.Ticker(sym).history(period="5y", interval="1d", auto_adjust=False)
+    ticker_obj = yf.Ticker(sym)
+    df = ticker_obj.history(period="5y", interval="1d", auto_adjust=False)
     if (df is None or df.empty) and sym.endswith(".TW"):
         alt = f"{sym[:-3]}.TWO"
-        df = yf.Ticker(alt).history(period="5y", interval="1d", auto_adjust=False)
+        ticker_obj = yf.Ticker(alt)
+        df = ticker_obj.history(period="5y", interval="1d", auto_adjust=False)
 
     if df is None or df.empty:
         raise HTTPException(status_code=404, detail=f"找不到 {sym} 的歷史 K 線資料")
@@ -1075,6 +1292,9 @@ def get_history(
             if val is not None:
                 target.append({"time": d, "value": round(val, 2)})
 
+    trading_date_list = [str(c["time"]) for c in candles]
+    events, upcoming_events = _fetch_stock_events(sym, trading_date_list, ticker_obj)
+
     base_payload = {
         "symbol": sym,
         "isIntraday": False,
@@ -1094,6 +1314,8 @@ def get_history(
         "macdDif": macd_dif,
         "macdDea": macd_dea,
         "macdHist": macd_hist,
+        "events": events,
+        "upcomingEvents": upcoming_events,
     }
     _set_cache(base_cache_key, base_payload)
     return {**base_payload, "range": range, "initialBars": initial_bars}

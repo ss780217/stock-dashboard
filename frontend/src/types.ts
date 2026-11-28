@@ -61,6 +61,15 @@ export interface LinePoint {
   value: number
 }
 
+export interface ChartEvent {
+  time?: string
+  date: string
+  type: 'revenue' | 'dividend' | 'conference' | 'earnings'
+  short: string
+  title: string
+  detail: string
+}
+
 export interface StockHistory {
   symbol: string
   range: TimeRange
@@ -82,6 +91,8 @@ export interface StockHistory {
   macdDif: LinePoint[]
   macdDea: LinePoint[]
   macdHist: LinePoint[]
+  events?: ChartEvent[]
+  upcomingEvents?: ChartEvent[]
 }
 
 export interface InstitutionalRow {

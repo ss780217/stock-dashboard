@@ -3,12 +3,14 @@ import {
   ColorType,
   CrosshairMode,
   LineStyle,
+  TickMarkType,
   createChart,
   type IChartApi,
+  type SeriesMarker,
   type Time,
 } from 'lightweight-charts'
-import { CandlestickChart, LineChart, Loader2 } from 'lucide-react'
-import type { ChartType, ColorMode, StockHistory, StockQuote, SubIndicator, TimeRange } from '../types'
+import { Calendar, Loader2 } from 'lucide-react'
+import type { ChartEvent, ColorMode, StockHistory, StockQuote, SubIndicator, TimeRange } from '../types'
 import { formatLots, formatPrice, formatSigned, getTrendColors } from '../utils/format'
 
 interface StockChartProps {
@@ -44,6 +46,33 @@ function formatTwClock(time: Time | string | number): string {
   return String(time)
 }
 
+function formatDailyTick(time: Time, tickMarkType: TickMarkType): string {
+  let y = 0
+  let m = 0
+  if (typeof time === 'string') {
+    const parts = time.split('-')
+    y = Number(parts[0] || 0)
+    m = Number(parts[1] || 0)
+  } else if (typeof time === 'object' && time !== null && 'year' in time) {
+    y = time.year
+    m = time.month
+  } else {
+    return ''
+  }
+  const mm = String(m).padStart(2, '0')
+  if (tickMarkType === TickMarkType.Year) return `${y}年`
+  if (tickMarkType === TickMarkType.Month) return `${y}/${mm}`
+  return ''
+}
+
+function formatDailyCrosshair(time: Time): string {
+  if (typeof time === 'string') return time.replace(/-/g, '/')
+  if (typeof time === 'object' && time !== null && 'year' in time) {
+    return `${time.year}/${String(time.month).padStart(2, '0')}/${String(time.day).padStart(2, '0')}`
+  }
+  return String(time)
+}
+
 export function StockChart({
   quote,
   history,
@@ -55,19 +84,19 @@ export function StockChart({
 }: StockChartProps) {
   const mainContainerRef = useRef<HTMLDivElement>(null)
   const subContainerRef = useRef<HTMLDivElement>(null)
+  const monthLinesRef = useRef<HTMLDivElement>(null)
   const mainChartRef = useRef<IChartApi | null>(null)
   const subChartRef = useRef<IChartApi | null>(null)
 
   const isIntradayRange = range === '1d'
-  const prevIsIntradayRef = useRef(isIntradayRange)
 
-  const [chartType, setChartType] = useState<ChartType>('candlestick')
   const [rangeResetTick, setRangeResetTick] = useState(0)
   const [showVwap, setShowVwap] = useState(true)
   const [showMA5, setShowMA5] = useState(true)
   const [showMA20, setShowMA20] = useState(true)
   const [showMA60, setShowMA60] = useState(true)
   const [showBoll, setShowBoll] = useState(false)
+  const [showEvents, setShowEvents] = useState(true)
   const [subIndicator, setSubIndicator] = useState<SubIndicator>('vol')
 
   const [hoverInfo, setHoverInfo] = useState<{
@@ -78,15 +107,8 @@ export function StockChart({
     close: number
     volume?: number
     vwap?: number
+    events?: ChartEvent[]
   } | null>(null)
-
-  // Auto-switch to curve when entering 1D, and back to candlesticks when returning to daily ranges
-  useEffect(() => {
-    if (prevIsIntradayRef.current !== isIntradayRange) {
-      setChartType(isIntradayRange ? 'line' : 'candlestick')
-      prevIsIntradayRef.current = isIntradayRange
-    }
-  }, [isIntradayRange])
 
   const colors = getTrendColors(colorMode)
   const isIntraday = Boolean(history?.isIntraday && history.range === '1d')
@@ -115,7 +137,10 @@ export function StockChart({
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: 'rgba(42, 46, 57, 0.45)' },
+        vertLines: {
+          visible: intraday,
+          color: 'rgba(42, 46, 57, 0.45)',
+        },
         horzLines: { color: 'rgba(42, 46, 57, 0.45)' },
       },
       crosshair: {
@@ -138,11 +163,9 @@ export function StockChart({
         horzTouchDrag: true,
         vertTouchDrag: false,
       },
-      localization: intraday
-        ? {
-            timeFormatter: (t: Time) => formatTwClock(t),
-          }
-        : undefined,
+      localization: {
+        timeFormatter: (t: Time) => (intraday ? formatTwClock(t) : formatDailyCrosshair(t)),
+      },
     }
 
     const mainChart = createChart(mainEl, {
@@ -165,7 +188,8 @@ export function StockChart({
         secondsVisible: false,
         fixLeftEdge: true,
         fixRightEdge: true,
-        tickMarkFormatter: intraday ? (t: Time) => formatTwClock(t) : undefined,
+        tickMarkFormatter: (t: Time, tickMarkType: TickMarkType) =>
+          intraday ? formatTwClock(t) : formatDailyTick(t, tickMarkType),
       },
       width: subEl.clientWidth,
       height: subEl.clientHeight,
@@ -189,33 +213,17 @@ export function StockChart({
     const candleMap = new Map(history.candles.map((c) => [String(c.time), c]))
     const volMap = new Map(history.volumes.map((v) => [String(v.time), v.value]))
     const vwapMap = new Map((history.vwap ?? []).map((p) => [String(p.time), p.value]))
+    const eventMap = new Map<string, ChartEvent[]>()
+    for (const ev of history.events ?? []) {
+      if (!ev.time) continue
+      const arr = eventMap.get(ev.time) ?? []
+      arr.push(ev)
+      eventMap.set(ev.time, arr)
+    }
 
     const baselinePrice = history.previousClose ?? quote?.previousClose ?? history.candles[0]?.open ?? null
 
-    if (chartType === 'candlestick') {
-      const s = mainChart.addCandlestickSeries({
-        upColor: colors.upHex,
-        downColor: colors.downHex,
-        borderUpColor: colors.upHex,
-        borderDownColor: colors.downHex,
-        wickUpColor: colors.upHex,
-        wickDownColor: colors.downHex,
-      })
-      s.setData([
-        ...history.candles.map((c) => ({ ...c, time: c.time as Time })),
-        ...whitespaceTail,
-      ])
-      if (intraday && baselinePrice !== null) {
-        s.createPriceLine({
-          price: baselinePrice,
-          color: 'rgba(148, 163, 184, 0.55)',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: '昨收',
-        })
-      }
-    } else if (intraday && baselinePrice !== null) {
+    if (intraday && baselinePrice !== null) {
       const s = mainChart.addBaselineSeries({
         baseValue: { type: 'price', price: baselinePrice },
         topLineColor: colors.upHex,
@@ -239,24 +247,51 @@ export function StockChart({
         title: '昨收',
       })
     } else {
-      const total = history.candles.length
-      const startIdx =
-        !intraday && history.initialBars && history.initialBars < total
-          ? Math.max(0, total - history.initialBars)
-          : 0
-      const first = history.candles[startIdx]?.close ?? 0
-      const last = history.candles[total - 1]?.close ?? 0
-      const lineColor = last >= first ? colors.upHex : colors.downHex
-      const s = mainChart.addAreaSeries({
-        lineColor,
-        topColor: `${lineColor}44`,
-        bottomColor: `${lineColor}00`,
-        lineWidth: 2,
+      const s = mainChart.addCandlestickSeries({
+        upColor: colors.upHex,
+        downColor: colors.downHex,
+        borderUpColor: colors.upHex,
+        borderDownColor: colors.downHex,
+        wickUpColor: colors.upHex,
+        wickDownColor: colors.downHex,
       })
       s.setData([
-        ...history.candles.map((c) => ({ time: c.time as Time, value: c.close })),
+        ...history.candles.map((c) => ({ ...c, time: c.time as Time })),
         ...whitespaceTail,
       ])
+      if (showEvents && history.events && history.events.length > 0) {
+        const markers: SeriesMarker<Time>[] = history.events
+          .filter((ev) => ev.time && candleMap.has(ev.time))
+          .map((ev) => {
+            if (ev.type === 'dividend') {
+              return {
+                time: ev.time as Time,
+                position: 'aboveBar',
+                color: '#c084fc',
+                shape: 'arrowDown',
+                text: ev.short,
+              }
+            }
+            if (ev.type === 'conference' || ev.type === 'earnings') {
+              return {
+                time: ev.time as Time,
+                position: 'aboveBar',
+                color: '#f59e0b',
+                shape: 'square',
+                text: ev.short,
+              }
+            }
+            return {
+              time: ev.time as Time,
+              position: 'belowBar',
+              color: '#38bdf8',
+              shape: 'circle',
+              text: ev.short,
+            }
+          })
+        markers.sort((a, b) => String(a.time).localeCompare(String(b.time)))
+        s.setMarkers(markers)
+      }
     }
 
     // Overlays: VWAP for 1D; MA5 / MA20 / MA60 / BOLL for daily ranges
@@ -383,9 +418,53 @@ export function StockChart({
         .setData(history.macdDea.map((p) => ({ time: p.time as Time, value: p.value })))
     }
 
+    // Draw month-start-only vertical divider lines for daily ranges
+    const monthStartTimes: Time[] = []
+    if (!intraday) {
+      let prevYm = ''
+      for (const c of history.candles) {
+        const s = String(c.time)
+        const ym = s.slice(0, 7)
+        if (ym !== prevYm) {
+          if (prevYm !== '') {
+            monthStartTimes.push(c.time as Time)
+          }
+          prevYm = ym
+        }
+      }
+    }
+
+    const updateMonthLines = () => {
+      const container = monthLinesRef.current
+      if (!container) return
+      if (intraday || monthStartTimes.length === 0) {
+        container.innerHTML = ''
+        return
+      }
+      const priceScaleW = mainChart.priceScale('right').width() || 56
+      const maxX = Math.max(0, mainEl.clientWidth - priceScaleW)
+      const ts = mainChart.timeScale()
+      const frag = document.createDocumentFragment()
+      for (const t of monthStartTimes) {
+        const x = ts.timeToCoordinate(t)
+        if (x === null || x < 2 || x > maxX) continue
+        const line = document.createElement('div')
+        line.style.position = 'absolute'
+        line.style.top = '0'
+        line.style.bottom = '26px'
+        line.style.left = `${Math.round(x)}px`
+        line.style.width = '1px'
+        line.style.backgroundColor = 'rgba(148, 163, 184, 0.18)'
+        frag.appendChild(line)
+      }
+      container.innerHTML = ''
+      container.appendChild(frag)
+    }
+
     // Sync time scales between main & sub chart
     let syncing = false
     mainChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+      updateMonthLines()
       if (syncing || !r) return
       syncing = true
       subChart.timeScale().setVisibleLogicalRange(r)
@@ -396,6 +475,7 @@ export function StockChart({
       syncing = true
       mainChart.timeScale().setVisibleLogicalRange(r)
       syncing = false
+      updateMonthLines()
     })
 
     const applyInitialViewport = () => {
@@ -409,6 +489,7 @@ export function StockChart({
         mainChart.timeScale().fitContent()
         subChart.timeScale().fitContent()
       }
+      requestAnimationFrame(updateMonthLines)
     }
 
     applyInitialViewport()
@@ -432,6 +513,7 @@ export function StockChart({
         close: c.close,
         volume: volMap.get(key),
         vwap: vwapMap.get(key),
+        events: eventMap.get(key),
       })
     })
 
@@ -446,6 +528,8 @@ export function StockChart({
       }
       if (prevWidth === 0 && nextWidth > 0) {
         applyInitialViewport()
+      } else {
+        requestAnimationFrame(updateMonthLines)
       }
       prevWidth = nextWidth
     })
@@ -507,13 +591,13 @@ export function StockChart({
   }, [
     history,
     quote?.previousClose,
-    chartType,
     rangeResetTick,
     showVwap,
     showMA5,
     showMA20,
     showMA60,
     showBoll,
+    showEvents,
     subIndicator,
     colors.upHex,
     colors.downHex,
@@ -619,36 +703,26 @@ export function StockChart({
               >
                 BOLL
               </button>
+              <button
+                type="button"
+                onClick={() => setShowEvents((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                  showEvents
+                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                    : 'border-[#232936] text-slate-500'
+                }`}
+                title="於 K 線圖標示月營收公告(營)、除息(息)、法說會(法)"
+              >
+                <Calendar className="w-3 h-3" />
+                行事曆
+              </button>
             </>
           )}
-
-          <div className="flex items-center bg-[#0b0e11] p-0.5 rounded-md border border-[#232936] ml-1">
-            <button
-              type="button"
-              title={isIntradayRange ? '分時 K 線' : 'K線圖'}
-              onClick={() => setChartType('candlestick')}
-              className={`p-1 rounded cursor-pointer ${
-                chartType === 'candlestick' ? 'bg-[#232936] text-white' : 'text-slate-400'
-              }`}
-            >
-              <CandlestickChart className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              title={isIntradayRange ? '分時走勢曲線' : '折線圖'}
-              onClick={() => setChartType('line')}
-              className={`p-1 rounded cursor-pointer ${
-                chartType === 'line' ? 'bg-[#232936] text-white' : 'text-slate-400'
-              }`}
-            >
-              <LineChart className="w-3.5 h-3.5" />
-            </button>
-          </div>
         </div>
       </div>
 
       {/* OHLC / Intraday Readout */}
-      <div className="h-4 flex items-center gap-3 text-[11px] text-slate-400 tabular-nums overflow-x-auto no-scrollbar">
+      <div className="min-h-4 flex items-center gap-3 text-[11px] text-slate-400 tabular-nums overflow-x-auto no-scrollbar">
         {hoverInfo ? (
           isIntraday ? (
             <>
@@ -679,11 +753,29 @@ export function StockChart({
             </>
           ) : (
             <>
-              <span className="text-slate-200 font-medium">{hoverInfo.label}</span>
-              <span>開 {formatPrice(hoverInfo.open)}</span>
-              <span>高 {formatPrice(hoverInfo.high)}</span>
-              <span>低 {formatPrice(hoverInfo.low)}</span>
-              <span className="text-slate-100 font-semibold">收 {formatPrice(hoverInfo.close)}</span>
+              <span className="text-slate-200 font-medium shrink-0">{hoverInfo.label}</span>
+              <span className="shrink-0">開 {formatPrice(hoverInfo.open)}</span>
+              <span className="shrink-0">高 {formatPrice(hoverInfo.high)}</span>
+              <span className="shrink-0">低 {formatPrice(hoverInfo.low)}</span>
+              <span className="text-slate-100 font-semibold shrink-0">收 {formatPrice(hoverInfo.close)}</span>
+              {showEvents && hoverInfo.events && hoverInfo.events.length > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium whitespace-nowrap">
+                  {hoverInfo.events.map((ev, i) => (
+                    <span
+                      key={`${ev.type}-${i}`}
+                      className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                        ev.type === 'dividend'
+                          ? 'bg-purple-500/15 text-purple-200 border-purple-500/35'
+                          : ev.type === 'conference' || ev.type === 'earnings'
+                            ? 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+                            : 'bg-sky-500/15 text-sky-200 border-sky-500/35'
+                      }`}
+                    >
+                      {ev.detail}
+                    </span>
+                  ))}
+                </span>
+              )}
             </>
           )
         ) : isIntraday ? (
@@ -694,12 +786,38 @@ export function StockChart({
             {' · Ctrl+滾輪縮放'}
           </span>
         ) : (
-          <span className="text-slate-500">滑動檢視每日開高低收 · Ctrl+滾輪縮放</span>
+          <span className="text-slate-500">
+            滑動檢視每日開高低收{showEvents ? ' · 營=月營收 / 息=除息 / 法=法說' : ''} · Ctrl+滾輪縮放
+          </span>
         )}
       </div>
 
+      {/* Upcoming Calendar Events Strip */}
+      {!isIntraday && showEvents && history?.upcomingEvents && history.upcomingEvents.length > 0 && (
+        <div className="flex items-center gap-2 flex-wrap text-[11px] bg-[#0b0e11] border border-[#1e2433] rounded px-2.5 py-1">
+          <span className="text-slate-400 font-medium inline-flex items-center gap-1">
+            <Calendar className="w-3 h-3 text-amber-400" />
+            預告行事曆
+          </span>
+          {history.upcomingEvents.map((ev, i) => (
+            <span
+              key={`${ev.type}-${ev.date}-${i}`}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border font-mono ${
+                ev.type === 'dividend'
+                  ? 'bg-purple-500/15 text-purple-200 border-purple-500/35'
+                  : 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+              }`}
+            >
+              <span>{ev.date}</span>
+              <span className="font-sans font-medium">{ev.title}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* Main Chart + Sub Chart */}
       <div className="relative rounded-md border border-[#1e2433] bg-[#0e121a] overflow-hidden">
+        <div ref={monthLinesRef} className="pointer-events-none absolute inset-0 z-[1]" />
         {loading && (
           <div className="absolute inset-0 flex items-center justify-center bg-[#0e121a]/80 z-10">
             <div className="flex items-center gap-2 text-xs text-slate-300">

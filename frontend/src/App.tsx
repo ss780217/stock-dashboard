@@ -57,6 +57,29 @@ function loadGroups(): WatchlistGroup[] {
   return DEFAULT_GROUPS
 }
 
+function getDefaultRangeByMarketTime(): TimeRange {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Taipei',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date())
+    const weekday = parts.find((p) => p.type === 'weekday')?.value ?? ''
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0')
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0')
+    const isWeekday = !['Sat', 'Sun'].includes(weekday)
+    const mins = hour * 60 + minute
+    if (isWeekday && mins >= 8 * 60 + 30 && mins <= 13 * 60 + 35) {
+      return '1d'
+    }
+  } catch {
+    // fallback to 3mo
+  }
+  return '3mo'
+}
+
 export default function App() {
   const [groups, setGroups] = useState<WatchlistGroup[]>(loadGroups)
   const [activeGroupId, setActiveGroupId] = useState<string>('ALL')
@@ -78,7 +101,7 @@ export default function App() {
   const seenAlertIdsRef = useRef<Set<string>>(new Set())
   const alertsInitializedRef = useRef<boolean>(false)
 
-  const [range, setRange] = useState<TimeRange>('3mo')
+  const [range, setRange] = useState<TimeRange>(getDefaultRangeByMarketTime)
   const [history, setHistory] = useState<StockHistory | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
