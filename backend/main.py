@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import math
 import os
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -19,7 +23,20 @@ from pydantic import BaseModel, Field
 
 TW_TZ = timezone(timedelta(hours=8))
 
-app = FastAPI(title="StockPulse TW API", version="2.0.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    task = asyncio.create_task(_background_alert_monitor())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="StockPulse TW API", version="2.0.0", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,6 +51,12 @@ WATCHLIST_FILE = Path(
     os.getenv(
         "WATCHLIST_FILE",
         str(Path(__file__).resolve().parent / "data" / "watchlist.json"),
+    )
+)
+ALERTS_CONFIG_FILE = Path(
+    os.getenv(
+        "ALERTS_CONFIG_FILE",
+        str(Path(__file__).resolve().parent / "data" / "alerts.json"),
     )
 )
 UPSTASH_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -1183,28 +1206,308 @@ def _load_tdcc_over400_map() -> dict[str, float]:
     return over400_map
 
 
-def _fetch_taiex_5d_return() -> float | None:
-    """Compute TAIEX (^TWII) 5-trading-day return % for Relative Strength (RS) comparison."""
+def _fetch_taiex_regime(as_of: str | None = None) -> tuple[float | None, bool | None]:
+    """Compute TAIEX (^TWII) 5-day return % and whether TAIEX is above MA20 (up to as_of date)."""
     try:
-        df = yf.Ticker("^TWII").history(period="1mo", interval="1d", auto_adjust=False)
-        if df is not None and len(df) >= 6:
-            c_now = _safe_float(df.iloc[-1].get("Close"))
-            c_prev = _safe_float(df.iloc[-6].get("Close"))
-            if c_now is not None and c_prev is not None and c_prev > 0:
-                return round(((c_now - c_prev) / c_prev) * 100.0, 2)
+        df = yf.Ticker("^TWII").history(period="6mo", interval="1d", auto_adjust=False)
+        if df is not None and not df.empty:
+            if as_of:
+                df = df[df.index.strftime("%Y-%m-%d") <= as_of]
+            closes = df["Close"].dropna()
+            if len(closes) >= 20:
+                c_now = _safe_float(closes.iloc[-1])
+                c_5d = _safe_float(closes.iloc[-6]) if len(closes) >= 6 else None
+                ma20 = _safe_float(closes.tail(20).mean())
+                ret5 = (
+                    round(((c_now - c_5d) / c_5d) * 100.0, 2)
+                    if c_now is not None and c_5d is not None and c_5d > 0
+                    else None
+                )
+                above_ma20 = (c_now >= ma20) if (c_now is not None and ma20 is not None) else None
+                return ret5, above_ma20
     except Exception:
         pass
-    return None
+    return None, None
 
 
-def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
-    """Fetch last 6 TWSE trading days + BWIBBU valuation + TDCC whale % for full-market screening."""
+def _load_screener_technicals(
+    codes: list[str],
+    as_of: str | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Bulk-compute BB(20,2), RSI(14), KD(9,3,3) & 20D high breakout up to as_of date (cached 1h)."""
+    cache_key = f"tw_screener_technicals:{as_of or 'latest'}"
     if not force_refresh:
-        cached = _get_cache("tw_screener_universe", SCREENER_TTL)
+        cached = _get_cache(cache_key, SCREENER_TTL)
         if cached is not None:
             return cached
 
-    today = datetime.now(TW_TZ).date()
+    if not codes:
+        return {}
+
+    symbols = [f"{c}.TW" for c in codes]
+    result: dict[str, dict[str, Any]] = {}
+    try:
+        raw = yf.download(
+            symbols,
+            period="6mo" if as_of else "3mo",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=True,
+        )
+        if raw is None or raw.empty:
+            return {}
+
+        multi = isinstance(raw.columns, pd.MultiIndex)
+        top_level = set(raw.columns.get_level_values(0)) if multi else set()
+
+        for code in codes:
+            sym = f"{code}.TW"
+            if multi:
+                if sym not in top_level:
+                    continue
+                df = raw[sym]
+            else:
+                df = raw
+            df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+            if as_of:
+                df = df[df.index.strftime("%Y-%m-%d") <= as_of]
+            if len(df) < 25:
+                continue
+
+            o = df["Open"].astype(float)
+            h = df["High"].astype(float)
+            l = df["Low"].astype(float)
+            c = df["Close"].astype(float)
+            v = df["Volume"].astype(float)
+
+            ma20 = c.rolling(20).mean()
+            bb_std = c.rolling(20).std()
+            bb_up = ma20 + 2.0 * bb_std
+            bb_lo = ma20 - 2.0 * bb_std
+            bb_width = ((bb_up - bb_lo) / ma20) * 100.0
+
+            rsi14_s = _compute_rsi(c, 14)
+
+            low9 = l.rolling(9).min()
+            high9 = h.rolling(9).max()
+            rsv = ((c - low9) / (high9 - low9).replace(0, float("nan"))) * 100.0
+            k_s = rsv.ewm(alpha=1 / 3, adjust=False).mean()
+
+            v_ma5 = v.shift(1).rolling(5).mean()
+            vol_ratio_s = v / v_ma5.replace(0, float("nan"))
+            high20_prev = h.shift(1).rolling(20).max()
+
+            obv_dir = c.diff().fillna(0.0).apply(lambda x: 1.0 if x > 0 else (-1.0 if x < 0 else 0.0))
+            obv_s = (obv_dir * v).cumsum()
+            obv_ma10_s = obv_s.rolling(10).mean()
+
+            o_now = _safe_float(o.iloc[-1])
+            h_now = _safe_float(h.iloc[-1])
+            c_now = _safe_float(c.iloc[-1])
+            bb_lo_now = _safe_float(bb_lo.iloc[-1])
+            bb_up_now = _safe_float(bb_up.iloc[-1])
+            bb_w_prev = _safe_float(bb_width.iloc[-2]) if len(bb_width) >= 2 else None
+            bb_w_now = _safe_float(bb_width.iloc[-1])
+            rsi_now = _safe_float(rsi14_s.iloc[-1])
+            k_now = _safe_float(k_s.iloc[-1])
+            vr_now = _safe_float(vol_ratio_s.iloc[-1])
+            h20_now = _safe_float(high20_prev.iloc[-1])
+            obv_now = _safe_float(obv_s.iloc[-1])
+            obv_ma10_now = _safe_float(obv_ma10_s.iloc[-1])
+
+            obv_weak = bool(obv_now is not None and obv_ma10_now is not None and obv_now < obv_ma10_now)
+            upper_shadow_pct = (
+                round(((h_now - max(o_now, c_now)) / c_now) * 100.0, 2)
+                if h_now is not None and o_now is not None and c_now is not None and c_now > 0
+                else None
+            )
+
+            is_triple_oversold = bool(
+                c_now is not None
+                and bb_lo_now is not None
+                and rsi_now is not None
+                and k_now is not None
+                and c_now <= bb_lo_now * 1.01
+                and rsi_now < 35.0
+                and k_now < 20.0
+            )
+            is_squeeze_breakout = bool(
+                c_now is not None
+                and bb_up_now is not None
+                and bb_w_prev is not None
+                and vr_now is not None
+                and h20_now is not None
+                and bb_w_prev < 12.0
+                and c_now > bb_up_now
+                and vr_now >= 1.5
+                and c_now > h20_now
+            )
+            is_div_overbought = bool(k_now is not None and k_now > 80.0 and obv_weak)
+            is_upper_shadow_spike = bool(
+                vr_now is not None and vr_now >= 1.8 and upper_shadow_pct is not None and upper_shadow_pct > 2.0
+            )
+
+            result[code] = {
+                "rsi14": round(rsi_now, 1) if rsi_now is not None else None,
+                "kVal": round(k_now, 1) if k_now is not None else None,
+                "bbWidth": round(bb_w_now, 1) if bb_w_now is not None else None,
+                "obvWeak": obv_weak,
+                "upperShadowPct": upper_shadow_pct,
+                "isTripleOversold": is_triple_oversold,
+                "isSqueezeBreakout": is_squeeze_breakout,
+                "isDivOverbought": is_div_overbought,
+                "isUpperShadowSpike": is_upper_shadow_spike,
+            }
+
+        if result:
+            _set_cache(cache_key, result)
+    except Exception:
+        pass
+    return result
+
+
+def _attach_forward_outcomes(items: list[dict[str, Any]], as_of_date: str) -> dict[str, Any]:
+    """For historical base dates, fetch actual next-day & 5-day (or latest) forward returns for displayed stocks."""
+    if not items:
+        return {
+            "nextDayDate": None,
+            "nextDayCount": 0,
+            "nextDayWinRate": None,
+            "nextDayAvgPct": None,
+            "after5dCount": 0,
+            "after5dWinRate": None,
+            "after5dAvgPct": None,
+            "after5dLabel": "5日表現",
+        }
+
+    symbols = [it["symbol"] for it in items]
+    cache_key = f"tw_forward:{as_of_date}:{','.join(sorted(symbols))}"
+    cached = _get_cache(cache_key, SCREENER_TTL)
+    if cached is not None:
+        fwd_map, summary = cached
+        for it in items:
+            f = fwd_map.get(it["symbol"])
+            if f:
+                it.update(f)
+        return summary
+
+    fwd_map: dict[str, dict[str, Any]] = {}
+    next_day_rets: list[float] = []
+    after5_rets: list[float] = []
+    next_day_date_found: str | None = None
+    max_horizon_days = 0
+
+    try:
+        raw = yf.download(
+            symbols,
+            start=as_of_date,
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=True,
+        )
+        if raw is not None and not raw.empty:
+            multi = isinstance(raw.columns, pd.MultiIndex)
+            top_level = set(raw.columns.get_level_values(0)) if multi else set()
+
+            for it in items:
+                sym = it["symbol"]
+                if multi:
+                    if sym not in top_level:
+                        continue
+                    df = raw[sym]
+                else:
+                    df = raw
+                df = df.dropna(subset=["Open", "Close"])
+                future = df[df.index.strftime("%Y-%m-%d") > as_of_date]
+                if future.empty:
+                    continue
+
+                base_close = float(it["price"])
+                t1_row = future.iloc[0]
+                t1_date = future.index[0].strftime("%Y-%m-%d")
+                if next_day_date_found is None:
+                    next_day_date_found = t1_date
+
+                t1_open = _safe_float(t1_row["Open"])
+                t1_close = _safe_float(t1_row["Close"])
+                next_ret = (
+                    round(((t1_close - base_close) / base_close) * 100.0, 2)
+                    if t1_close is not None and base_close > 0
+                    else None
+                )
+
+                after5_ret = None
+                horizon_d = None
+                if len(future) >= 2 and t1_open is not None and t1_open > 0:
+                    target_idx = min(4, len(future) - 1)  # 5th future trading day or latest available
+                    exit_close = _safe_float(future.iloc[target_idx]["Close"])
+                    if exit_close is not None:
+                        after5_ret = round(((exit_close - t1_open) / t1_open) * 100.0, 2)
+                        horizon_d = target_idx + 1
+                        if horizon_d > max_horizon_days:
+                            max_horizon_days = horizon_d
+
+                rec = {
+                    "nextDayDate": t1_date,
+                    "nextDayReturnPct": next_ret,
+                    "after5dReturnPct": after5_ret,
+                    "after5dDays": horizon_d,
+                }
+                fwd_map[sym] = rec
+                it.update(rec)
+                if next_ret is not None:
+                    next_day_rets.append(next_ret)
+                if after5_ret is not None:
+                    after5_rets.append(after5_ret)
+    except Exception:
+        pass
+
+    summary = {
+        "nextDayDate": next_day_date_found,
+        "nextDayCount": len(next_day_rets),
+        "nextDayWinRate": round((sum(1 for x in next_day_rets if x > 0) / len(next_day_rets)) * 100.0, 1)
+        if next_day_rets
+        else None,
+        "nextDayDropRate": round((sum(1 for x in next_day_rets if x < 0) / len(next_day_rets)) * 100.0, 1)
+        if next_day_rets
+        else None,
+        "nextDayAvgPct": round(sum(next_day_rets) / len(next_day_rets), 2) if next_day_rets else None,
+        "after5dCount": len(after5_rets),
+        "after5dWinRate": round((sum(1 for x in after5_rets if x > 0) / len(after5_rets)) * 100.0, 1)
+        if after5_rets
+        else None,
+        "after5dDropRate": round((sum(1 for x in after5_rets if x < 0) / len(after5_rets)) * 100.0, 1)
+        if after5_rets
+        else None,
+        "after5dAvgPct": round(sum(after5_rets) / len(after5_rets), 2) if after5_rets else None,
+        "after5dLabel": f"{max_horizon_days}日表現(隔日開買)" if max_horizon_days > 0 else "5日表現",
+    }
+    _set_cache(cache_key, (fwd_map, summary))
+    return summary
+
+
+def _load_screener_universe(force_refresh: bool = False, as_of: str | None = None) -> dict[str, Any]:
+    """Fetch last 6 TWSE trading days up to as_of + BWIBBU valuation + TDCC whale % for full-market screening."""
+    cache_key = f"tw_screener_universe:{as_of or 'latest'}"
+    if not force_refresh:
+        cached = _get_cache(cache_key, SCREENER_TTL)
+        if cached is not None:
+            return cached
+
+    if as_of:
+        try:
+            anchor_date = datetime.strptime(as_of, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="基準日格式錯誤，請使用 YYYY-MM-DD")
+        today = min(anchor_date, datetime.now(TW_TZ).date())
+    else:
+        today = datetime.now(TW_TZ).date()
+
     candidates: list[str] = []
     cur = today
     while len(candidates) < 12:
@@ -1216,7 +1519,7 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_bwibbu = pool.submit(_load_bwibbu_map)
         f_whale = pool.submit(_load_tdcc_over400_map)
-        f_mkt = pool.submit(_fetch_taiex_5d_return)
+        f_mkt = pool.submit(_fetch_taiex_regime, as_of)
 
         for res in pool.map(_fetch_twse_day_bundle, candidates[:8]):
             if res is not None:
@@ -1228,19 +1531,30 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
 
         bwibbu_map = f_bwibbu.result()
         whale_map = f_whale.result()
-        market_ret_5d = f_mkt.result()
+        market_ret_5d, market_above_ma20 = f_mkt.result()
 
     valid_days.sort(key=lambda x: x[0], reverse=True)
     valid_days = valid_days[:6]
 
     if not valid_days:
-        raise HTTPException(status_code=503, detail="目前無法取得證交所全市場法人與價量資料，請稍後再試")
+        raise HTTPException(status_code=503, detail="目前無法取得該基準日前後的證交所全市場資料，請換一個交易日再試")
 
     trading_dates = [d[0] for d in valid_days]
     as_of_date = trading_dates[0]
     latest_t86 = valid_days[0][1]
     latest_mi = valid_days[0][2]
     oldest_mi = valid_days[-1][2] if len(valid_days) >= 2 else {}
+
+    # Bulk-compute BB/RSI14/KD/20D-High technicals up to as_of_date for top 180 liquid non-ETF stocks
+    top_liquid_codes = [
+        c
+        for c, m in sorted(
+            [(code, mi) for code, mi in latest_mi.items() if not code.startswith("00") and mi["volume"] >= 500],
+            key=lambda x: x[1]["tradeValue"],
+            reverse=True,
+        )[:180]
+    ]
+    tech_map = _load_screener_technicals(top_liquid_codes, as_of=as_of_date, force_refresh=force_refresh)
 
     items: list[dict[str, Any]] = []
     for code, mi in latest_mi.items():
@@ -1275,6 +1589,24 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
         trust_5d = sum((d[1].get(code) or {}).get("trust", 0) for d in days_for_sum)
         dealer_5d = sum((d[1].get(code) or {}).get("dealer", 0) for d in days_for_sum)
         total_5d = sum((d[1].get(code) or {}).get("total", 0) for d in days_for_sum)
+        total_2d = sum((d[1].get(code) or {}).get("total", 0) for d in valid_days[:2])
+
+        # Consecutive down / up days
+        down_streak = 0
+        for _, _, day_mi in valid_days:
+            rec_m = day_mi.get(code)
+            if rec_m and (rec_m.get("change") or 0) < 0:
+                down_streak += 1
+            else:
+                break
+
+        up_streak = 0
+        for _, _, day_mi in valid_days:
+            rec_m = day_mi.get(code)
+            if rec_m and (rec_m.get("change") or 0) > 0:
+                up_streak += 1
+            else:
+                break
 
         today_inst = latest_t86.get(code) or {"foreign": 0, "trust": 0, "dealer": 0, "total": 0}
         inst_buy_pct = round((today_inst["total"] / vol_today) * 100.0, 1) if vol_today > 0 else 0.0
@@ -1305,6 +1637,13 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
         )
 
         val_info = bwibbu_map.get(code) or {}
+        tech_info = tech_map.get(code) or {}
+        is_oversold_inst = bool(
+            down_streak >= 3 and ret_5d is not None and ret_5d <= -5.0 and total_2d > 0
+        )
+        is_div_overbought = bool(tech_info.get("isDivOverbought", False))
+        is_up3_upper_shadow = bool(up_streak >= 3 and bool(tech_info.get("isUpperShadowSpike", False)))
+        is_bear_mkt_up3 = bool(market_above_ma20 is False and up_streak >= 3)
 
         items.append(
             {
@@ -1328,9 +1667,12 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
                 "trust5d": trust_5d,
                 "dealer5d": dealer_5d,
                 "total5d": total_5d,
+                "total2d": total_2d,
                 "foreignStreak": foreign_streak,
                 "trustStreak": trust_streak,
                 "totalStreak": total_streak,
+                "downStreak": down_streak,
+                "upStreak": up_streak,
                 "instBuyPct": inst_buy_pct,
                 "trustBuyPct": trust_buy_pct,
                 "trustTodayValueWan": trust_today_val_wan,
@@ -1341,6 +1683,17 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
                 "dividendYield": val_info.get("dividendYield"),
                 "pb": val_info.get("pb"),
                 "whaleOver400Pct": whale_map.get(code),
+                "rsi14": tech_info.get("rsi14"),
+                "kVal": tech_info.get("kVal"),
+                "bbWidth": tech_info.get("bbWidth"),
+                "obvWeak": bool(tech_info.get("obvWeak", False)),
+                "upperShadowPct": tech_info.get("upperShadowPct"),
+                "isTripleOversold": bool(tech_info.get("isTripleOversold", False)),
+                "isOversoldInst": is_oversold_inst,
+                "isSqueezeBreakout": bool(tech_info.get("isSqueezeBreakout", False)),
+                "isDivOverbought": is_div_overbought,
+                "isUp3UpperShadow": is_up3_upper_shadow,
+                "isBearMktUp3": is_bear_mkt_up3,
             }
         )
 
@@ -1349,9 +1702,10 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
         "tradingDays": trading_dates,
         "totalScanned": len(items),
         "marketReturn5d": market_ret_5d,
+        "marketAboveMa20": market_above_ma20,
         "items": items,
     }
-    _set_cache("tw_screener_universe", universe)
+    _set_cache(cache_key, universe)
     return universe
 
 
@@ -1359,7 +1713,7 @@ def _load_screener_universe(force_refresh: bool = False) -> dict[str, Any]:
 def get_screener(
     strategy: str = Query(
         "turnover",
-        pattern="^(turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
+        pattern="^(triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
     ),
     investor: str = Query("total", pattern="^(total|foreign|trust)$"),
     min_streak: int = Query(3, ge=1, le=6),
@@ -1367,10 +1721,11 @@ def get_screener(
     min_volume: int = Query(1000, ge=0, le=50000),
     exclude_etf: bool = Query(True),
     only_up: bool = Query(False),
+    as_of: str | None = Query(None, pattern="^\\d{4}-\\d{2}-\\d{2}$"),
     limit: int = Query(60, ge=10, le=150),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    universe = _load_screener_universe(force_refresh=refresh)
+    universe = _load_screener_universe(force_refresh=refresh, as_of=as_of)
     base_items: list[dict[str, Any]] = [
         it
         for it in universe["items"]
@@ -1382,6 +1737,12 @@ def get_screener(
     streak_field = f"{investor}Streak"
     sum_field = f"{investor}5d"
 
+    triple_oversold_matches = [it for it in base_items if it["isTripleOversold"]]
+    oversold_inst_matches = [it for it in base_items if it["isOversoldInst"]]
+    squeeze_breakout_matches = [it for it in base_items if it["isSqueezeBreakout"]]
+    div_overbought_matches = [it for it in base_items if it["isDivOverbought"]]
+    up3_upper_shadow_matches = [it for it in base_items if it["isUp3UpperShadow"]]
+    bear_mkt_up3_matches = [it for it in base_items if it["isBearMktUp3"]]
     turnover_matches = [it for it in base_items if it["tradeValue"] > 0]
     inst_matches = [it for it in base_items if it[streak_field] >= min_streak]
     trust_first_matches = [it for it in base_items if it["isTrustFirstBuy"]]
@@ -1403,7 +1764,42 @@ def get_screener(
         and it["total5d"] > 0
     ]
 
-    if strategy == "turnover":
+    if strategy == "triple_oversold":
+        filtered = sorted(
+            triple_oversold_matches,
+            key=lambda x: (x["rsi14"] if x["rsi14"] is not None else 999, x["kVal"] if x["kVal"] is not None else 999),
+        )
+    elif strategy == "oversold_inst":
+        filtered = sorted(
+            oversold_inst_matches,
+            key=lambda x: (x["total2d"], -(x["return5d"] or 0)),
+            reverse=True,
+        )
+    elif strategy == "squeeze_breakout":
+        filtered = sorted(
+            squeeze_breakout_matches,
+            key=lambda x: (x["volumeRatio"], x["tradeValue"]),
+            reverse=True,
+        )
+    elif strategy == "div_overbought":
+        filtered = sorted(
+            div_overbought_matches,
+            key=lambda x: (x["kVal"] if x["kVal"] is not None else -1, x["tradeValue"]),
+            reverse=True,
+        )
+    elif strategy == "up3_upper_shadow":
+        filtered = sorted(
+            up3_upper_shadow_matches,
+            key=lambda x: (x["upperShadowPct"] or 0, x["volumeRatio"]),
+            reverse=True,
+        )
+    elif strategy == "bear_mkt_up3":
+        filtered = sorted(
+            bear_mkt_up3_matches,
+            key=lambda x: (x["return5d"] or 0, x["upStreak"]),
+            reverse=True,
+        )
+    elif strategy == "turnover":
         filtered = sorted(turnover_matches, key=lambda x: x["tradeValue"], reverse=True)
     elif strategy == "institutional":
         filtered = sorted(inst_matches, key=lambda x: (x[streak_field], x[sum_field]), reverse=True)
@@ -1440,13 +1836,31 @@ def get_screener(
             reverse=True,
         )
 
+    sliced = [dict(x) for x in filtered[:limit]]
+    is_historical = bool(as_of)
+    forward_summary = None
+    if is_historical:
+        forward_summary = _attach_forward_outcomes(sliced, universe["asOfDate"])
+        if forward_summary["nextDayCount"] == 0:
+            is_historical = False
+            forward_summary = None
+
     return {
         "asOfDate": universe["asOfDate"],
+        "requestedDate": as_of,
+        "isHistorical": is_historical,
         "tradingDays": universe["tradingDays"],
         "totalScanned": universe["totalScanned"],
         "marketReturn5d": universe["marketReturn5d"],
+        "marketAboveMa20": universe["marketAboveMa20"],
         "strategy": strategy,
         "counts": {
+            "triple_oversold": len(triple_oversold_matches),
+            "oversold_inst": len(oversold_inst_matches),
+            "squeeze_breakout": len(squeeze_breakout_matches),
+            "div_overbought": len(div_overbought_matches),
+            "up3_upper_shadow": len(up3_upper_shadow_matches),
+            "bear_mkt_up3": len(bear_mkt_up3_matches),
             "turnover": min(len(turnover_matches), limit),
             "institutional": len(inst_matches),
             "trust_first": len(trust_first_matches),
@@ -1456,7 +1870,8 @@ def get_screener(
             "rs_leader": len(rs_matches),
             "value_div": len(value_div_matches),
         },
-        "results": filtered[:limit],
+        "forwardSummary": forward_summary,
+        "results": sliced,
     }
 
 
@@ -1536,6 +1951,8 @@ def _fetch_twse_mis_listed_codes(codes: list[str]) -> dict[str, dict[str, Any]]:
                         "change": change,
                         "changePercent": change_pct,
                         "volume": vol_lots,
+                        "bestBid": bids[0]["price"] if bids else None,
+                        "bestAsk": asks[0]["price"] if asks else None,
                         "lastDate": formatted_date,
                         "tradeTime": item.get("t") or None,
                     }
@@ -1622,6 +2039,8 @@ def _load_live_screener_pool(force_refresh: bool = False) -> dict[str, Any]:
                 "estTradeValue": est_trade_val,
                 "isLimitUp": is_limit_up,
                 "nearHighPct": near_high_pct,
+                "bestBid": live.get("bestBid"),
+                "bestAsk": live.get("bestAsk"),
                 "lastDate": live["lastDate"],
                 "tradeTime": live["tradeTime"],
             }
@@ -1688,6 +2107,491 @@ def get_live_screener(
         },
         "results": filtered[:limit],
     }
+
+
+# --- Proactive Intraday Alert Monitor ---
+DEFAULT_ALERT_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "intervalSeconds": 60,
+    "cooldownMinutes": 30,
+    "rules": {
+        "watchlistChangePct": 4.0,
+        "watchlistSwingPct": 2.0,
+        "watchlistLimitAlert": True,
+        "mainstreamVolRatio": 2.5,
+        "mainstreamMinGainPct": 2.5,
+        "mainstreamLimitUp": True,
+        "largeBuyAlert": True,
+        "largeSellAlert": True,
+        "largeOrderMinWan": 3000,
+    },
+    "priceTargets": [],
+}
+
+_alert_events: list[dict[str, Any]] = []
+_alert_cooldowns: dict[tuple[str, str], float] = {}
+_recent_price_history: dict[str, deque[tuple[float, float]]] = {}
+_prev_volume_snapshot: dict[str, tuple[float, int, float]] = {}
+_alert_monitor_status: dict[str, Any] = {
+    "lastScanAt": None,
+    "scanCount": 0,
+}
+
+
+class PriceTargetModel(BaseModel):
+    id: str
+    symbol: str
+    name: str
+    direction: str = Field(..., pattern="^(above|below)$")
+    targetPrice: float = Field(..., gt=0)
+    enabled: bool = True
+
+
+class AlertRulesModel(BaseModel):
+    watchlistChangePct: float = Field(4.0, ge=0, le=10)
+    watchlistSwingPct: float = Field(2.0, ge=0, le=10)
+    watchlistLimitAlert: bool = True
+    mainstreamVolRatio: float = Field(2.5, ge=0, le=10)
+    mainstreamMinGainPct: float = Field(2.5, ge=0, le=10)
+    mainstreamLimitUp: bool = True
+    largeBuyAlert: bool = True
+    largeSellAlert: bool = True
+    largeOrderMinWan: int = Field(3000, ge=500, le=100000)
+
+
+class AlertConfigModel(BaseModel):
+    enabled: bool = True
+    intervalSeconds: int = Field(60, ge=30, le=300)
+    cooldownMinutes: int = Field(30, ge=1, le=240)
+    rules: AlertRulesModel
+    priceTargets: list[PriceTargetModel] = Field(default_factory=list)
+
+
+def _read_alert_config() -> dict[str, Any]:
+    if ALERTS_CONFIG_FILE.exists():
+        try:
+            parsed = json.loads(ALERTS_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and "rules" in parsed:
+                merged = {**DEFAULT_ALERT_CONFIG, **parsed}
+                merged["rules"] = {**DEFAULT_ALERT_CONFIG["rules"], **(parsed.get("rules") or {})}
+                return merged
+        except Exception:
+            pass
+    return json.loads(json.dumps(DEFAULT_ALERT_CONFIG))
+
+
+def _write_alert_config(cfg: dict[str, Any]) -> None:
+    ALERTS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ALERTS_CONFIG_FILE.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(ALERTS_CONFIG_FILE)
+
+
+def _emit_alert(
+    *,
+    symbol: str,
+    code: str,
+    name: str,
+    category: str,
+    badge: str,
+    title: str,
+    detail: str,
+    price: float | None,
+    change_pct: float | None,
+    severity: str,
+    cooldown_sec: float,
+    ignore_cooldown: bool,
+) -> bool:
+    now_ts = time.time()
+    key = (symbol, f"{category}:{badge}")
+    if not ignore_cooldown:
+        last_ts = _alert_cooldowns.get(key)
+        if last_ts is not None and (now_ts - last_ts) < cooldown_sec:
+            return False
+
+    _alert_cooldowns[key] = now_ts
+    now_tw = datetime.now(TW_TZ)
+    ev = {
+        "id": f"al_{int(now_ts * 1000)}_{code}_{category}_{len(_alert_events)}",
+        "timestamp": int(now_ts * 1000),
+        "timeText": now_tw.strftime("%H:%M:%S"),
+        "symbol": symbol,
+        "code": code,
+        "name": name,
+        "category": category,
+        "badge": badge,
+        "title": title,
+        "detail": detail,
+        "price": price,
+        "changePercent": change_pct,
+        "severity": severity,
+    }
+    _alert_events.insert(0, ev)
+    if len(_alert_events) > 100:
+        del _alert_events[100:]
+    return True
+
+
+def _run_alert_scan(ignore_cooldown: bool = False) -> int:
+    cfg = _read_alert_config()
+    rules = cfg["rules"]
+    cooldown_sec = max(60, int(cfg.get("cooldownMinutes", 30)) * 60)
+    now_ts = time.time()
+    created = 0
+
+    stored_groups, _ = _read_watchlist_storage()
+    groups = stored_groups if stored_groups is not None else DEFAULT_WATCHLIST_GROUPS
+    watch_syms: list[str] = []
+    seen_s: set[str] = set()
+    for g in groups:
+        for s in g.get("symbols", []):
+            u = str(s).strip().upper()
+            if u and u not in seen_s:
+                seen_s.add(u)
+                watch_syms.append(u)
+    for pt in cfg.get("priceTargets", []):
+        u = str(pt.get("symbol", "")).strip().upper()
+        if u and u not in seen_s:
+            seen_s.add(u)
+            watch_syms.append(u)
+
+    watch_quotes = _fetch_twse_mis_batch(watch_syms) if watch_syms else {}
+
+    # 1. Custom price targets
+    for pt in cfg.get("priceTargets", []):
+        if not pt.get("enabled", True):
+            continue
+        sym = str(pt["symbol"]).upper()
+        q = watch_quotes.get(sym)
+        if not q or q.get("price") is None:
+            continue
+        p = float(q["price"])
+        tp = float(pt["targetPrice"])
+        direction = pt["direction"]
+        hit = (direction == "above" and p >= tp) or (direction == "below" and p <= tp)
+        if hit:
+            dir_text = "突破目標價" if direction == "above" else "跌破目標價"
+            if _emit_alert(
+                symbol=sym,
+                code=q["code"],
+                name=q["name"],
+                category="price_target",
+                badge="到價提醒",
+                title=f"{dir_text} {tp:.2f}",
+                detail=f"目前報價 {p:.2f}（{q.get('changePercent', 0):+.2f}%）",
+                price=p,
+                change_pct=q.get("changePercent"),
+                severity="high",
+                cooldown_sec=cooldown_sec,
+                ignore_cooldown=ignore_cooldown,
+            ):
+                created += 1
+
+    def _check_large_order(
+        *,
+        sym: str,
+        code: str,
+        name: str,
+        price: float,
+        vol_lots: int,
+        avg_vol_5d: int,
+        change_pct: float | None,
+        best_bid: float | None,
+        best_ask: float | None,
+        is_watchlist: bool,
+    ) -> int:
+        prev = _prev_volume_snapshot.get(sym)
+        _prev_volume_snapshot[sym] = (now_ts, vol_lots, price)
+        if not prev:
+            return 0
+        prev_ts, prev_vol, prev_price = prev
+        dt = now_ts - prev_ts
+        if dt < 15 or dt > 180:
+            return 0
+        delta_vol = vol_lots - prev_vol
+        if delta_vol < 50:
+            return 0
+
+        delta_wan = round((delta_vol * price * 1000.0) / 1e4)
+        avg_per_min = max(1.0, (avg_vol_5d / 270.0) if avg_vol_5d > 0 else 20.0)
+        vol_mult = round((delta_vol * (60.0 / dt)) / avg_per_min, 1)
+        min_wan = int(rules.get("largeOrderMinWan", 3000) or 3000)
+        meets_size = (delta_wan >= min_wan) or (is_watchlist and delta_vol >= 200)
+        if not (meets_size and vol_mult >= 5.0):
+            return 0
+
+        is_buy = (price > prev_price) or (best_ask is not None and price >= best_ask and price >= prev_price)
+        is_sell = (price < prev_price) or (best_bid is not None and price <= best_bid and price <= prev_price)
+
+        val_text = f"{delta_wan / 10000:.2f}億" if delta_wan >= 10000 else f"{delta_wan:,}萬"
+        if is_buy and rules.get("largeBuyAlert", True):
+            if _emit_alert(
+                symbol=sym,
+                code=code,
+                name=name,
+                category="large_buy",
+                badge="大單買進",
+                title=f"1分鐘突發大量買進 +{delta_vol:,} 張（約 {val_text}）",
+                detail=f"瞬間量能為平常每分鐘均量 {vol_mult:.1f} 倍 · 價 {prev_price:.2f} → {price:.2f}",
+                price=price,
+                change_pct=change_pct,
+                severity="high",
+                cooldown_sec=cooldown_sec,
+                ignore_cooldown=ignore_cooldown,
+            ):
+                return 1
+        elif is_sell and rules.get("largeSellAlert", True):
+            if _emit_alert(
+                symbol=sym,
+                code=code,
+                name=name,
+                category="large_sell",
+                badge="大單賣出",
+                title=f"1分鐘突發大量賣出 {delta_vol:,} 張（約 {val_text}）",
+                detail=f"瞬間量能為平常每分鐘均量 {vol_mult:.1f} 倍 · 價 {prev_price:.2f} → {price:.2f}",
+                price=price,
+                change_pct=change_pct,
+                severity="high",
+                cooldown_sec=cooldown_sec,
+                ignore_cooldown=ignore_cooldown,
+            ):
+                return 1
+        return 0
+
+    # 2. Watchlist surge / 5-min swing / limit-up-down / sudden large buy-sell
+    change_threshold = float(rules.get("watchlistChangePct", 0) or 0)
+    swing_threshold = float(rules.get("watchlistSwingPct", 0) or 0)
+    checked_large_syms: set[str] = set()
+    for sym, q in watch_quotes.items():
+        p = q.get("price")
+        pct = q.get("changePercent")
+        if p is None:
+            continue
+
+        checked_large_syms.add(sym)
+        bids = q.get("bids") or []
+        asks = q.get("asks") or []
+        created += _check_large_order(
+            sym=sym,
+            code=q["code"],
+            name=q["name"],
+            price=float(p),
+            vol_lots=int(q.get("volume") or 0),
+            avg_vol_5d=0,
+            change_pct=pct,
+            best_bid=bids[0]["price"] if bids else None,
+            best_ask=asks[0]["price"] if asks else None,
+            is_watchlist=True,
+        )
+
+        hist = _recent_price_history.setdefault(sym, deque(maxlen=10))
+        hist.append((now_ts, float(p)))
+        if swing_threshold > 0 and len(hist) >= 2:
+            old_ts, old_p = hist[0]
+            if (now_ts - old_ts) <= 360 and old_p > 0:
+                swing_pct = round(((float(p) - old_p) / old_p) * 100.0, 2)
+                if abs(swing_pct) >= swing_threshold:
+                    tag = "5分急拉" if swing_pct > 0 else "5分急殺"
+                    if _emit_alert(
+                        symbol=sym,
+                        code=q["code"],
+                        name=q["name"],
+                        category="swing",
+                        badge=tag,
+                        title=f"短線 5 分鐘內異動 {swing_pct:+.2f}%",
+                        detail=f"由 {old_p:.2f} 快速變動至 {float(p):.2f}",
+                        price=float(p),
+                        change_pct=pct,
+                        severity="high",
+                        cooldown_sec=cooldown_sec,
+                        ignore_cooldown=ignore_cooldown,
+                    ):
+                        created += 1
+
+        if rules.get("watchlistLimitAlert", True) and pct is not None and abs(pct) >= 9.5:
+            tag = "自選漲停" if pct > 0 else "自選跌停"
+            if _emit_alert(
+                symbol=sym,
+                code=q["code"],
+                name=q["name"],
+                category="limit",
+                badge=tag,
+                title=f"逼近或觸及{'漲停' if pct > 0 else '跌停'}（{pct:+.2f}%）",
+                detail=f"目前報價 {float(p):.2f} · 成交量 {q.get('volume') or 0:,} 張",
+                price=float(p),
+                change_pct=pct,
+                severity="high",
+                cooldown_sec=cooldown_sec,
+                ignore_cooldown=ignore_cooldown,
+            ):
+                created += 1
+        elif change_threshold > 0 and pct is not None and abs(pct) >= change_threshold:
+            tag = "自選大漲" if pct > 0 else "自選大跌"
+            if _emit_alert(
+                symbol=sym,
+                code=q["code"],
+                name=q["name"],
+                category="change_pct",
+                badge=tag,
+                title=f"當日漲跌幅突破 {pct:+.2f}%",
+                detail=f"報價 {float(p):.2f} · 成交量 {q.get('volume') or 0:,} 張",
+                price=float(p),
+                change_pct=pct,
+                severity="medium",
+                cooldown_sec=cooldown_sec,
+                ignore_cooldown=ignore_cooldown,
+            ):
+                created += 1
+
+    # 3. Mainstream 120-stock live pool radar (volume surge, limit-up & sudden large buy/sell)
+    vol_ratio_th = float(rules.get("mainstreamVolRatio", 0) or 0)
+    min_gain_th = float(rules.get("mainstreamMinGainPct", 2.5) or 0)
+    if (
+        vol_ratio_th > 0
+        or rules.get("mainstreamLimitUp", True)
+        or rules.get("largeBuyAlert", True)
+        or rules.get("largeSellAlert", True)
+    ):
+        try:
+            pool = _load_live_screener_pool(force_refresh=False)
+            now_tw = datetime.now(TW_TZ)
+            after_930 = (now_tw.hour > 9) or (now_tw.hour == 9 and now_tw.minute >= 30) or ignore_cooldown
+            surge_added = 0
+            limit_added = 0
+            for it in pool["items"]:
+                if it.get("isEtf") or (it.get("volume") or 0) < 500:
+                    continue
+                if it["symbol"] not in checked_large_syms:
+                    created += _check_large_order(
+                        sym=it["symbol"],
+                        code=it["code"],
+                        name=it["name"],
+                        price=float(it["price"]),
+                        vol_lots=int(it.get("volume") or 0),
+                        avg_vol_5d=int(it.get("avgVolume5d") or 0),
+                        change_pct=it.get("changePercent"),
+                        best_bid=it.get("bestBid"),
+                        best_ask=it.get("bestAsk"),
+                        is_watchlist=False,
+                    )
+                if rules.get("mainstreamLimitUp", True) and it.get("isLimitUp") and limit_added < 5:
+                    if _emit_alert(
+                        symbol=it["symbol"],
+                        code=it["code"],
+                        name=it["name"],
+                        category="limit",
+                        badge="主流漲停",
+                        title=f"主流股強勢觸及漲停（{it.get('changePercent', 0):+.2f}%）",
+                        detail=f"即時成交值 {it['estTradeValue']:.1f}億 · 預估量比 {it['estVolumeRatio']:.1f}x",
+                        price=it["price"],
+                        change_pct=it.get("changePercent"),
+                        severity="high",
+                        cooldown_sec=cooldown_sec,
+                        ignore_cooldown=ignore_cooldown,
+                    ):
+                        created += 1
+                        limit_added += 1
+                elif (
+                    vol_ratio_th > 0
+                    and after_930
+                    and it["estVolumeRatio"] >= vol_ratio_th
+                    and (it.get("changePercent") or 0) >= min_gain_th
+                    and surge_added < 5
+                ):
+                    if _emit_alert(
+                        symbol=it["symbol"],
+                        code=it["code"],
+                        name=it["name"],
+                        category="volume_surge",
+                        badge="爆量點火",
+                        title=f"預估量比 {it['estVolumeRatio']:.1f}x ＋ 漲幅 {it.get('changePercent', 0):+.2f}%",
+                        detail=f"即時成交值 {it['estTradeValue']:.1f}億 · 累積 {it['volume']:,} 張",
+                        price=it["price"],
+                        change_pct=it.get("changePercent"),
+                        severity="medium",
+                        cooldown_sec=cooldown_sec,
+                        ignore_cooldown=ignore_cooldown,
+                    ):
+                        created += 1
+                        surge_added += 1
+        except Exception:
+            pass
+
+    _alert_monitor_status["lastScanAt"] = int(time.time() * 1000)
+    _alert_monitor_status["scanCount"] += 1
+    return created
+
+
+async def _background_alert_monitor() -> None:
+    await asyncio.sleep(5)
+    while True:
+        cfg = _read_alert_config()
+        interval = max(30, int(cfg.get("intervalSeconds", 60)))
+        try:
+            is_open, _ = _tw_market_status()
+            if cfg.get("enabled", True) and is_open:
+                await asyncio.to_thread(_run_alert_scan, False)
+        except Exception:
+            pass
+        await asyncio.sleep(interval)
+
+
+def _alerts_payload() -> dict[str, Any]:
+    is_open, status_label = _tw_market_status()
+    return {
+        "config": _read_alert_config(),
+        "alerts": _alert_events,
+        "status": {
+            "isMarketOpen": is_open,
+            "marketStatus": status_label,
+            "lastScanAt": _alert_monitor_status["lastScanAt"],
+            "scanCount": _alert_monitor_status["scanCount"],
+        },
+    }
+
+
+@app.get("/api/alerts")
+def get_alerts() -> dict[str, Any]:
+    return _alerts_payload()
+
+
+@app.put("/api/alerts/config")
+def update_alert_config(body: AlertConfigModel) -> dict[str, Any]:
+    cfg = body.model_dump()
+    _write_alert_config(cfg)
+    return _alerts_payload()
+
+
+@app.post("/api/alerts/scan")
+def scan_alerts_now(ignore_cooldown: bool = Query(True)) -> dict[str, Any]:
+    new_count = _run_alert_scan(ignore_cooldown=ignore_cooldown)
+    return {**_alerts_payload(), "newCount": new_count}
+
+
+@app.post("/api/alerts/test")
+def send_test_alert() -> dict[str, Any]:
+    _emit_alert(
+        symbol="2330.TW",
+        code="2330",
+        name="台積電",
+        category="test",
+        badge="測試推播",
+        title="主動監控時間軸推播測試成功！",
+        detail="盤中觸發到價、急拉急殺或主流股爆量點火時，新訊息會持續疊加在最上方，點擊下方個股標籤即可看 K 線。",
+        price=None,
+        change_pct=None,
+        severity="info",
+        cooldown_sec=0,
+        ignore_cooldown=True,
+    )
+    return _alerts_payload()
+
+
+@app.delete("/api/alerts")
+def clear_alerts() -> dict[str, Any]:
+    _alert_events.clear()
+    _alert_cooldowns.clear()
+    return _alerts_payload()
 
 
 @app.get("/api/search")

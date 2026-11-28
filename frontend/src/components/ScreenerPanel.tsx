@@ -1,18 +1,25 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Award,
   Banknote,
+  Calendar,
   Check,
   Flame,
+  History,
   Loader2,
   Plus,
   RefreshCw,
   Rocket,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
+  Target,
+  TrendingDown,
   TrendingUp,
+  Trophy,
   Users,
   Zap,
 } from 'lucide-react'
@@ -38,10 +45,111 @@ type SortField =
   | 'default'
   | 'price'
   | 'changePercent'
+  | 'nextDayReturn'
   | 'tradeValue'
   | 'volumeRatio'
   | 'primaryMetric'
   | 'secondaryMetric'
+
+const QUANT_COMBO_TABS: {
+  key: ScreenerStrategy
+  label: string
+  winBadge: string
+  desc: string
+  icon: typeof Trophy
+  guide: TooltipGuide
+}[] = [
+  {
+    key: 'triple_oversold',
+    label: '三重超賣反彈',
+    winBadge: '5日勝率 61.5%',
+    desc: '布林觸下軌 ＋ RSI(14)<35 ＋ KD(K<20) 三重超賣共振，短線 3～5 日快打反彈',
+    icon: Target,
+    guide: {
+      title: '三重超賣反彈（1年期回測 5日勝率 61.5% / 均報 +4.50%）',
+      formula: '收盤觸及布林下軌(20,2) ＋ RSI(14) < 35 ＋ KD(9,3,3) K值 < 20（掃描前 200 大主流股）。',
+      meaning: '樣本內 61.2% → 樣本外 61.8% 零衰減，代表短線賣壓已達極限、反彈機率高。',
+      usage: '屬於 3～5 天短線反彈策略，見反彈獲利就分批收割，不宜長抱。',
+    },
+  },
+  {
+    key: 'oversold_inst',
+    label: '超跌法人低接',
+    winBadge: '5日勝率 63.8%',
+    desc: '連跌 ≥ 3 日（5日跌 ≥ 5%）且近 2 日三大法人逆勢買超，抓散戶砍、法人撿的錯殺股',
+    icon: TrendingDown,
+    guide: {
+      title: '超跌法人低接（回測 5日勝率 63.8% / 均報 +2.32%）',
+      formula: '連續下跌 ≥ 3 個交易日、近 5 日跌幅 ≤ -5%，且近 2 日三大法人合計逆勢買超 > 0。',
+      meaning: '空頭或修正盤中極度抗跌，散戶停損殺低時法人趁機低接吸收籌碼。',
+      usage: '適合在震盪或回檔盤中逢低布局 3～5 日反彈波段。',
+    },
+  },
+  {
+    key: 'squeeze_breakout',
+    label: '壓縮突破主升段',
+    winBadge: '10日勝率 60.6%',
+    desc: '布林帶寬壓縮(<12%)後帶量(≥1.5x)突破上軌且創 20 日新高，大盤站上 MA20 時最強',
+    icon: Trophy,
+    guide: {
+      title: '壓縮突破主升段（1年期回測 10日勝率 60.6% / 均報 +3.09%）',
+      formula: '前一日布林帶寬 < 12%（整理壓縮）＋ 今日帶量(≥1.5x)突破布林上軌 ＋ 創近 20 日新高。',
+      meaning: '唯一 10 日勝率比 5 日更高的真波段主升段策略，避開已漲多的假突破。',
+      usage: '搭配上方「大盤站上 MA20（多頭）」燈號使用效果最佳，適合抱 5～10 日波段。',
+    },
+  },
+]
+
+const BEARISH_COMBO_TABS: {
+  key: ScreenerStrategy
+  label: string
+  dropBadge: string
+  desc: string
+  icon: typeof AlertTriangle
+  guide: TooltipGuide
+}[] = [
+  {
+    key: 'div_overbought',
+    label: '高檔量價背離',
+    dropBadge: '5日跌率 70.1%',
+    desc: 'KD(K>80) 高檔超買但 OBV 能量潮跌破 10 日均線，主力邊拉邊出貨、5日平均 -3.15%',
+    icon: AlertTriangle,
+    guide: {
+      title: '高檔量價背離（1年期回測 5日跌率 70.1% / 均 -3.15%）',
+      formula: 'KD(9,3,3) K值 > 80（高檔超買）＋ OBV 能量潮 < OBV 10日均線（量能背離轉弱）。',
+      meaning: '樣本內 63.6% → 樣本外 84.6%，上漲量縮、下跌出量，扣成本做空淨勝率達 64.6%。',
+      usage: '手上有持股時可作為獲利了結／減碼警訊，或切忌追高，亦可供反向操作參考。',
+    },
+  },
+  {
+    key: 'up3_upper_shadow',
+    label: '連漲爆量避雷針',
+    dropBadge: '5日跌率 61.8%',
+    desc: '連漲 ≥ 3 日後爆量(≥1.8x)留長上影線(>2%)，高檔賣壓湧現、遇大盤修正跌率飆至 69.4%',
+    icon: TrendingDown,
+    guide: {
+      title: '連漲爆量避雷針（1年期回測 5日跌率 61.8% / 均 -1.47%）',
+      formula: '連續收漲 ≥ 3 個交易日 ＋ 當日量比 ≥ 1.8x ＋ 上影線長度 > 收盤價 2%。',
+      meaning: '樣本內 59.6% → 樣本外 68.2%；若同時處於「大盤修正」跌率高達 69.4%（均 -6.71%）。',
+      usage: '典型高檔出貨避雷針訊號，短線容易拉回整理，避免隔日開高追買。',
+    },
+  },
+  {
+    key: 'bear_mkt_up3',
+    label: '弱勢盤連漲誘多',
+    dropBadge: '5日跌率 62.7%',
+    desc: '大盤跌破 MA20 修正期間，個股逆勢連漲 ≥ 3 日，補跌與隔日出貨風險高（5日均 -3.60%）',
+    icon: AlertTriangle,
+    guide: {
+      title: '弱勢盤連漲誘多（1年期回測 5日跌率 62.7% / 均 -3.60%）',
+      formula: '加權指數收盤 < MA20（大盤修正）＋ 個股連續上漲 ≥ 3 個交易日。',
+      meaning: '樣本內 55.0% → 樣本外 74.7%，弱勢盤中逆勢連漲股常成為資金最後提款機。',
+      usage: '僅在大盤跌破月線時觸發；多頭盤為 0 檔屬正常現象，提醒弱勢盤勿追連漲股。',
+    },
+  },
+]
+
+const BEARISH_STRATEGY_SET = new Set<ScreenerStrategy>(['div_overbought', 'up3_upper_shadow', 'bear_mkt_up3'])
 
 const STRATEGY_TABS: {
   key: ScreenerStrategy
@@ -164,6 +272,7 @@ export function ScreenerPanel({
   const [minVolume, setMinVolume] = useState<number>(1000)
   const [excludeEtf, setExcludeEtf] = useState<boolean>(true)
   const [onlyUp, setOnlyUp] = useState<boolean>(false)
+  const [asOfDate, setAsOfDate] = useState<string>('')
 
   const [sortField, setSortField] = useState<SortField>('default')
   const [sortAsc, setSortAsc] = useState<boolean>(false)
@@ -172,9 +281,11 @@ export function ScreenerPanel({
   const [loading, setLoading] = useState<boolean>(true)
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [error, setError] = useState<string | null>(null)
+  const reqSeqRef = useRef(0)
 
   const loadData = useCallback(
     async (forceRefresh = false) => {
+      const seq = ++reqSeqRef.current
       if (forceRefresh) {
         setRefreshing(true)
       } else {
@@ -190,17 +301,22 @@ export function ScreenerPanel({
           minVolume,
           excludeEtf,
           onlyUp,
+          asOf: asOfDate || null,
           refresh: forceRefresh,
         })
+        if (seq !== reqSeqRef.current) return
         setData(res)
       } catch (e) {
+        if (seq !== reqSeqRef.current) return
         setError(e instanceof Error ? e.message : '盤後選股載入失敗')
       } finally {
-        setLoading(false)
-        setRefreshing(false)
+        if (seq === reqSeqRef.current) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     },
-    [strategy, investor, minStreak, minVolRatio, minVolume, excludeEtf, onlyUp]
+    [strategy, investor, minStreak, minVolRatio, minVolume, excludeEtf, onlyUp, asOfDate]
   )
 
   useEffect(() => {
@@ -243,6 +359,12 @@ export function ScreenerPanel({
 
   const getPrimarySortVal = useCallback(
     (item: ScreenerItem) => {
+      if (strategy === 'triple_oversold') return -(item.rsi14 ?? 999)
+      if (strategy === 'oversold_inst') return item.downStreak * 100 - (item.return5d ?? 0)
+      if (strategy === 'squeeze_breakout') return -(item.bbWidth ?? 999)
+      if (strategy === 'div_overbought') return item.kVal ?? -Infinity
+      if (strategy === 'up3_upper_shadow') return item.upperShadowPct ?? -Infinity
+      if (strategy === 'bear_mkt_up3') return item.upStreak * 100 + (item.return5d ?? 0)
       if (strategy === 'value_div') return item.dividendYield ?? -Infinity
       if (strategy === 'rs_leader') return item.rs5d ?? -Infinity
       if (strategy === 'trust_first') return item.trustTodayValueWan
@@ -254,6 +376,7 @@ export function ScreenerPanel({
 
   const getSecondarySortVal = useCallback(
     (item: ScreenerItem) => {
+      if (strategy === 'oversold_inst') return item.total2d
       if (strategy === 'co_buy') return item.foreignToday + item.trustToday
       if (strategy === 'trust_first') return item.trustBuyPct
       if (strategy === 'value_div') return item.total5d
@@ -274,6 +397,9 @@ export function ScreenerPanel({
       } else if (sortField === 'changePercent') {
         av = a.changePercent ?? -Infinity
         bv = b.changePercent ?? -Infinity
+      } else if (sortField === 'nextDayReturn') {
+        av = a.nextDayReturnPct ?? -Infinity
+        bv = b.nextDayReturnPct ?? -Infinity
       } else if (sortField === 'tradeValue') {
         av = a.tradeValue
         bv = b.tradeValue
@@ -296,11 +422,61 @@ export function ScreenerPanel({
     return sortAsc ? <ArrowUp className="w-3 h-3 inline ml-0.5" /> : <ArrowDown className="w-3 h-3 inline ml-0.5" />
   }
 
-  const activeMeta = STRATEGY_TABS.find((t) => t.key === strategy)!
+  const allTabs = [...QUANT_COMBO_TABS, ...BEARISH_COMBO_TABS, ...STRATEGY_TABS]
+  const activeMeta = allTabs.find((t) => t.key === strategy) ?? STRATEGY_TABS[0]
+  const isBearishStrategy = BEARISH_STRATEGY_SET.has(strategy)
   const investorLabel = investor === 'foreign' ? '外資' : investor === 'trust' ? '投信' : '三大法人'
 
   const primaryColMeta: { label: string; guide: TooltipGuide } =
-    strategy === 'value_div'
+    strategy === 'triple_oversold'
+      ? {
+          label: 'RSI14 / KD-K',
+          guide: {
+            title: 'RSI(14) 與 KD(9,3,3) K值',
+            text: '數值越低代表超賣越嚴重，同時觸及布林下軌時短線 5 日反彈勝率達 61.5%。',
+          },
+        }
+      : strategy === 'oversold_inst'
+        ? {
+            label: '連跌 / 5日跌幅',
+            guide: {
+              title: '連跌天數與近 5 日跌幅',
+              text: '顯示連續下跌天數與 5 日累計跌幅，搭配右側近 2 日法人逆勢買超確認低接力道。',
+            },
+          }
+        : strategy === 'squeeze_breakout'
+          ? {
+              label: '布林帶寬 / 突破',
+              guide: {
+                title: '布林通道帶寬 %',
+                text: '帶寬 < 12% 代表盤整壓縮完成，帶量突破上軌並創 20 日新高具 10 日波段動能。',
+              },
+            }
+          : strategy === 'div_overbought'
+            ? {
+                label: 'KD-K / OBV',
+                guide: {
+                  title: 'KD(9,3,3) K值與 OBV 背離',
+                  text: 'K值 > 80 處於高檔超買，但 OBV 已跌破 10 日均線，代表上漲量縮、主力邊拉邊出。',
+                },
+              }
+            : strategy === 'up3_upper_shadow'
+              ? {
+                  label: '連漲 / 上影%',
+                  guide: {
+                    title: '連漲天數與上影線長度 %',
+                    text: '連漲 3 日以上且爆量留長上影線（>2%），高檔獲利了結賣壓沉重。',
+                  },
+                }
+              : strategy === 'bear_mkt_up3'
+                ? {
+                    label: '連漲 / 5日漲幅',
+                    guide: {
+                      title: '弱勢盤逆勢連漲天數與 5 日漲幅',
+                      text: '大盤處於月線下方修正，個股逆勢連漲 ≥ 3 日，短線補跌風險高。',
+                    },
+                  }
+                : strategy === 'value_div'
       ? {
           label: '殖利率 / PE',
           guide: {
@@ -343,7 +519,15 @@ export function ScreenerPanel({
               }
 
   const secondaryColMeta: { label: string; guide: TooltipGuide } =
-    strategy === 'co_buy'
+    strategy === 'oversold_inst'
+      ? {
+          label: '近2日法人 / 大戶%',
+          guide: {
+            title: '近 2 日三大法人逆勢買超(張) / 集保大戶%',
+            text: '上方為股價連跌時法人近 2 日逆勢買超張數；下方為集保 ≥400 張大戶持股比例。',
+          },
+        }
+      : strategy === 'co_buy'
       ? {
           label: '今日土洋 / 大戶%',
           guide: {
@@ -371,9 +555,9 @@ export function ScreenerPanel({
     <div className="space-y-3">
       {/* Header + Strategy Selector Card */}
       <div className="rounded-lg bg-[#131722] border border-[#232936] p-3.5 sm:p-4 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="w-7 h-7 rounded-md bg-sky-500/15 border border-sky-500/30 flex items-center justify-center">
+        <div className="space-y-2.5">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-md bg-sky-500/15 border border-sky-500/30 flex items-center justify-center shrink-0">
               <Sparkles className="w-4 h-4 text-sky-400" />
             </div>
             <div>
@@ -384,27 +568,189 @@ export function ScreenerPanel({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 text-[11px] text-slate-400 flex-wrap">
-            {data && (
-              <span className="px-2 py-1 rounded bg-[#0b0e11] border border-[#232936] font-mono">
-                基準日 {data.asOfDate} · {data.totalScanned.toLocaleString('en-US')} 檔
-                {data.marketReturn5d !== null &&
-                  ` · 5日大盤 ${formatSigned(data.marketReturn5d, '%')}`}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => loadData(true)}
-              disabled={refreshing || loading}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0b0e11] border border-[#2a3142] text-slate-300 hover:border-sky-500/60 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
-              重掃
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            {/* Left: Date Selector + Rescan Controls */}
+            <div className="flex items-center gap-2 flex-wrap">
+              {data && (
+                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0b0e11] border border-[#2a3142]">
+                  {loading || refreshing ? (
+                    <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+                  ) : (
+                    <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  )}
+                  <span className="text-slate-400">基準日</span>
+                  <input
+                    type="date"
+                    value={asOfDate || data.asOfDate}
+                    max={new Date().toISOString().slice(0, 10)}
+                    onChange={(e) => setAsOfDate(e.target.value)}
+                    className="bg-transparent text-slate-100 font-mono text-[11px] focus:outline-none cursor-pointer [color-scheme:dark]"
+                    title="選擇歷史基準日，查看隔日與 5 日後實際表現"
+                  />
+                  {asOfDate && (
+                    <button
+                      type="button"
+                      onClick={() => setAsOfDate('')}
+                      disabled={loading || refreshing}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 hover:bg-sky-500/30 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                      title="回到最新交易日"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      最新
+                    </button>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => loadData(true)}
+                disabled={refreshing || loading}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0b0e11] border border-[#2a3142] text-slate-300 hover:border-sky-500/60 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
+                重掃
+              </button>
+            </div>
+
+            {/* Right: Market Status Readouts */}
+            <div className="flex items-center gap-2 flex-wrap">
+              {data && data.marketAboveMa20 !== null && (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border font-semibold transition-opacity ${
+                    loading || refreshing
+                      ? 'bg-slate-800/60 text-slate-300 border-[#2a3142] opacity-80'
+                      : data.marketAboveMa20
+                        ? 'bg-[#f6465d]/15 text-[#f6465d] border-[#f6465d]/35'
+                        : 'bg-[#0ecb81]/15 text-[#0ecb81] border-[#0ecb81]/35'
+                  }`}
+                >
+                  {loading || refreshing ? (
+                    <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                  ) : (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        data.marketAboveMa20 ? 'bg-[#f6465d]' : 'bg-[#0ecb81]'
+                      }`}
+                    />
+                  )}
+                  {data.marketAboveMa20 ? '大盤多頭 (站上MA20)' : '大盤修正 (跌破MA20)'}
+                </span>
+              )}
+              {data && data.marketReturn5d !== null && (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#0b0e11] border border-[#232936] font-mono transition-opacity ${
+                    loading || refreshing ? 'opacity-70 text-slate-400' : ''
+                  }`}
+                >
+                  {(loading || refreshing) && (
+                    <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                  )}
+                  <span>5日大盤 {formatSigned(data.marketReturn5d, '%')}</span>
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* 8 Strategy Tabs (2x4 grid) */}
+        {/* Highlighted 3 Backtested 60%+ Bullish Combo Strategies */}
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+            <Trophy className="w-3.5 h-3.5" />
+            <span>實測回測 60%+ 高勝率多方組合（多指標共振）</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {QUANT_COMBO_TABS.map((tab) => {
+              const Icon = tab.icon
+              const active = strategy === tab.key
+              const count = data?.counts?.[tab.key]
+              return (
+                <InfoTooltip key={tab.key} guide={tab.guide} as="div">
+                  <button
+                    type="button"
+                    onClick={() => setStrategy(tab.key)}
+                    className={`w-full text-left rounded-lg px-3 py-2 border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-amber-500/15 border-amber-400/60 text-amber-100'
+                        : 'bg-[#0f131c] border-amber-500/25 text-slate-200 hover:border-amber-400/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5 text-xs font-bold truncate">
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-amber-300' : 'text-amber-400/80'}`} />
+                        <span className="truncate">{tab.label}</span>
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium">
+                          {tab.winBadge}
+                        </span>
+                        {count !== undefined && (
+                          <span
+                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                              active ? 'bg-amber-400 text-slate-950 font-bold' : 'bg-[#1a2030] text-slate-300'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                </InfoTooltip>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Highlighted 3 Backtested 60%+ Bearish / Inverse Warning Combo Strategies */}
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>實測回測 60%+ 反比避雷組合（高機率回檔／放空參考）</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {BEARISH_COMBO_TABS.map((tab) => {
+              const Icon = tab.icon
+              const active = strategy === tab.key
+              const count = data?.counts?.[tab.key]
+              return (
+                <InfoTooltip key={tab.key} guide={tab.guide} as="div">
+                  <button
+                    type="button"
+                    onClick={() => setStrategy(tab.key)}
+                    className={`w-full text-left rounded-lg px-3 py-2 border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-100'
+                        : 'bg-[#0f131c] border-emerald-500/25 text-slate-200 hover:border-emerald-400/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5 text-xs font-bold truncate">
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-emerald-300' : 'text-emerald-400/80'}`} />
+                        <span className="truncate">{tab.label}</span>
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-medium">
+                          {tab.dropBadge}
+                        </span>
+                        {count !== undefined && (
+                          <span
+                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                              active ? 'bg-emerald-400 text-slate-950 font-bold' : 'bg-[#1a2030] text-slate-300'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                </InfoTooltip>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* 8 Classic Strategy Tabs (2x4 grid) */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {STRATEGY_TABS.map((tab) => {
             const Icon = tab.icon
@@ -561,8 +907,84 @@ export function ScreenerPanel({
         </div>
       </div>
 
+      {/* Historical Time-Machine Summary Banner */}
+      {data?.isHistorical && data.forwardSummary && (
+        <div className="rounded-lg bg-sky-500/10 border border-sky-500/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 text-sky-200 font-semibold text-[11px]">
+              <History className="w-3.5 h-3.5" />
+              基準日回測驗證
+            </span>
+            <span className="text-slate-200">
+              基準日 <span className="font-mono font-semibold text-white">{data.asOfDate}</span>
+              {data.forwardSummary.nextDayDate && (
+                <>
+                  {' '}→ 隔日 <span className="font-mono font-semibold text-white">{data.forwardSummary.nextDayDate}</span>
+                </>
+              )}
+            </span>
+          </div>
+          <div className="flex items-center gap-4 tabular-nums flex-wrap">
+            {data.forwardSummary.nextDayCount > 0 && (
+              <div>
+                <span className="text-slate-400">隔日收盤：</span>
+                <span className="font-semibold text-slate-100">
+                  {isBearishStrategy
+                    ? `下跌率 ${(data.forwardSummary.nextDayDropRate ?? 0).toFixed(1)}%`
+                    : `勝率 ${data.forwardSummary.nextDayWinRate?.toFixed(1)}%`}
+                </span>
+                <span
+                  className={`ml-1.5 font-bold ${
+                    (data.forwardSummary.nextDayAvgPct ?? 0) > 0
+                      ? colors.upText
+                      : (data.forwardSummary.nextDayAvgPct ?? 0) < 0
+                        ? colors.downText
+                        : 'text-slate-300'
+                  }`}
+                >
+                  均 {formatSigned(data.forwardSummary.nextDayAvgPct, '%')}
+                </span>
+              </div>
+            )}
+            {data.forwardSummary.after5dCount > 0 && (
+              <div>
+                <span className="text-slate-400">{data.forwardSummary.after5dLabel}：</span>
+                <span className="font-semibold text-slate-100">
+                  {isBearishStrategy
+                    ? `下跌率 ${(data.forwardSummary.after5dDropRate ?? 0).toFixed(1)}%`
+                    : `勝率 ${data.forwardSummary.after5dWinRate?.toFixed(1)}%`}
+                </span>
+                <span
+                  className={`ml-1.5 font-bold ${
+                    (data.forwardSummary.after5dAvgPct ?? 0) > 0
+                      ? colors.upText
+                      : (data.forwardSummary.after5dAvgPct ?? 0) < 0
+                        ? colors.downText
+                        : 'text-slate-300'
+                  }`}
+                >
+                  均 {formatSigned(data.forwardSummary.after5dAvgPct, '%')}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Results Table Card */}
-      <div className="rounded-lg bg-[#131722] border border-[#232936] overflow-hidden">
+      <div className="relative rounded-lg bg-[#131722] border border-[#232936] overflow-hidden">
+        {(loading || refreshing) && data && (
+          <div className="absolute inset-0 z-20 bg-[#0b0e11]/75 backdrop-blur-[1px] flex items-center justify-center">
+            <div className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#131722] border border-sky-500/40 shadow-xl text-xs text-slate-200">
+              <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
+              <span>
+                {asOfDate
+                  ? `正在載入 ${asOfDate} 全市場資料與隔日表現...`
+                  : '正在更新最新全市場選股資料...'}
+              </span>
+            </div>
+          </div>
+        )}
         {loading && !data ? (
           <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
             <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
@@ -584,22 +1006,62 @@ export function ScreenerPanel({
                     <button
                       type="button"
                       onClick={() => handleSort('price')}
-                      className="hover:text-slate-200 cursor-pointer"
+                      className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight"
                     >
-                      收盤價
-                      <SortIcon col="price" />
+                      <span>
+                        收盤價
+                        <SortIcon col="price" />
+                      </span>
+                      {data?.asOfDate && (
+                        <span className="text-[10px] font-mono font-normal text-slate-500">
+                          基準 {data.asOfDate.slice(5).replace('-', '/')}
+                        </span>
+                      )}
                     </button>
                   </th>
                   <th className="py-2 px-2 text-right">
                     <button
                       type="button"
                       onClick={() => handleSort('changePercent')}
-                      className="hover:text-slate-200 cursor-pointer"
+                      className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight"
                     >
-                      漲跌幅
-                      <SortIcon col="changePercent" />
+                      <span>
+                        漲跌幅
+                        <SortIcon col="changePercent" />
+                      </span>
+                      {data?.asOfDate && (
+                        <span className="text-[10px] font-mono font-normal text-slate-500">
+                          基準 {data.asOfDate.slice(5).replace('-', '/')}
+                        </span>
+                      )}
                     </button>
                   </th>
+                  {data?.isHistorical && (
+                    <th className="py-2 px-2 text-right">
+                      <InfoTooltip
+                        guide={{
+                          title: '隔日 / 後續實際表現',
+                          text: '上方為基準日隔天收盤漲跌幅（對比基準日收盤）；下方為隔日開盤買進後 5 個交易日（或截至最新收盤）之報酬。',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSort('nextDayReturn')}
+                          className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight text-sky-300"
+                        >
+                          <span className="underline decoration-dotted decoration-sky-500/70 underline-offset-2">
+                            隔日 / 後續
+                            <SortIcon col="nextDayReturn" />
+                          </span>
+                          {data.forwardSummary?.nextDayDate && (
+                            <span className="text-[10px] font-mono font-normal text-sky-400/80">
+                              隔日 {data.forwardSummary.nextDayDate.slice(5).replace('-', '/')}
+                            </span>
+                          )}
+                        </button>
+                      </InfoTooltip>
+                    </th>
+                  )}
                   <th className="py-2 px-2 text-right">
                     <InfoTooltip
                       guide={{
@@ -610,10 +1072,17 @@ export function ScreenerPanel({
                       <button
                         type="button"
                         onClick={() => handleSort('tradeValue')}
-                        className="hover:text-slate-200 cursor-pointer underline decoration-dotted decoration-slate-600 underline-offset-4"
+                        className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight"
                       >
-                        成交值(億)
-                        <SortIcon col="tradeValue" />
+                        <span className="underline decoration-dotted decoration-slate-600 underline-offset-2">
+                          成交值(億)
+                          <SortIcon col="tradeValue" />
+                        </span>
+                        {data?.asOfDate && (
+                          <span className="text-[10px] font-mono font-normal text-slate-500">
+                            基準 {data.asOfDate.slice(5).replace('-', '/')}
+                          </span>
+                        )}
                       </button>
                     </InfoTooltip>
                   </th>
@@ -628,10 +1097,17 @@ export function ScreenerPanel({
                       <button
                         type="button"
                         onClick={() => handleSort('volumeRatio')}
-                        className="hover:text-slate-200 cursor-pointer underline decoration-dotted decoration-slate-600 underline-offset-4"
+                        className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight"
                       >
-                        量比 / 量(張)
-                        <SortIcon col="volumeRatio" />
+                        <span className="underline decoration-dotted decoration-slate-600 underline-offset-2">
+                          量比 / 量(張)
+                          <SortIcon col="volumeRatio" />
+                        </span>
+                        {data?.asOfDate && (
+                          <span className="text-[10px] font-mono font-normal text-slate-500">
+                            基準 {data.asOfDate.slice(5).replace('-', '/')}
+                          </span>
+                        )}
                       </button>
                     </InfoTooltip>
                   </th>
@@ -640,10 +1116,17 @@ export function ScreenerPanel({
                       <button
                         type="button"
                         onClick={() => handleSort('primaryMetric')}
-                        className="hover:text-slate-200 cursor-pointer underline decoration-dotted decoration-slate-600 underline-offset-4"
+                        className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight"
                       >
-                        {primaryColMeta.label}
-                        <SortIcon col="primaryMetric" />
+                        <span className="underline decoration-dotted decoration-slate-600 underline-offset-2">
+                          {primaryColMeta.label}
+                          <SortIcon col="primaryMetric" />
+                        </span>
+                        {data?.asOfDate && (
+                          <span className="text-[10px] font-mono font-normal text-slate-500">
+                            基準 {data.asOfDate.slice(5).replace('-', '/')}
+                          </span>
+                        )}
                       </button>
                     </InfoTooltip>
                   </th>
@@ -652,10 +1135,17 @@ export function ScreenerPanel({
                       <button
                         type="button"
                         onClick={() => handleSort('secondaryMetric')}
-                        className="hover:text-slate-200 cursor-pointer underline decoration-dotted decoration-slate-600 underline-offset-4"
+                        className="hover:text-slate-200 cursor-pointer inline-flex flex-col items-end gap-0.5 leading-tight"
                       >
-                        {secondaryColMeta.label}
-                        <SortIcon col="secondaryMetric" />
+                        <span className="underline decoration-dotted decoration-slate-600 underline-offset-2">
+                          {secondaryColMeta.label}
+                          <SortIcon col="secondaryMetric" />
+                        </span>
+                        {data?.asOfDate && (
+                          <span className="text-[10px] font-mono font-normal text-slate-500">
+                            基準 {data.asOfDate.slice(5).replace('-', '/')}
+                          </span>
+                        )}
                       </button>
                     </InfoTooltip>
                   </th>
@@ -717,6 +1207,38 @@ export function ScreenerPanel({
                         </span>
                       </td>
 
+                      {data?.isHistorical && (
+                        <td className="py-2 px-2 text-right">
+                          <div
+                            className={`font-bold ${
+                              (item.nextDayReturnPct ?? 0) > 0
+                                ? colors.upText
+                                : (item.nextDayReturnPct ?? 0) < 0
+                                  ? colors.downText
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {item.nextDayReturnPct !== null && item.nextDayReturnPct !== undefined
+                              ? formatSigned(item.nextDayReturnPct, '%')
+                              : '--'}
+                          </div>
+                          {item.after5dReturnPct !== null && item.after5dReturnPct !== undefined && (
+                            <div
+                              className={`text-[10px] ${
+                                item.after5dReturnPct > 0
+                                  ? colors.upText
+                                  : item.after5dReturnPct < 0
+                                    ? colors.downText
+                                    : 'text-slate-500'
+                              }`}
+                            >
+                              {item.after5dDays ? `${item.after5dDays}日 ` : '後續 '}
+                              {formatSigned(item.after5dReturnPct, '%')}
+                            </div>
+                          )}
+                        </td>
+                      )}
+
                       <td className="py-2 px-2 text-right font-semibold text-sky-300">
                         {item.tradeValue.toLocaleString('en-US', {
                           minimumFractionDigits: 1,
@@ -732,7 +1254,51 @@ export function ScreenerPanel({
 
                       {/* Dynamic Primary Metric Column */}
                       <td className="py-2 px-2 text-right">
-                        {strategy === 'value_div' ? (
+                        {strategy === 'triple_oversold' ? (
+                          <div>
+                            <div className="font-semibold text-amber-300">
+                              RSI {item.rsi14 !== null ? item.rsi14.toFixed(1) : '--'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              K {item.kVal !== null ? item.kVal.toFixed(1) : '--'}
+                            </div>
+                          </div>
+                        ) : strategy === 'oversold_inst' ? (
+                          <div>
+                            <div className="font-semibold text-emerald-300">連跌 {item.downStreak} 日</div>
+                            <div className={`text-[10px] ${colors.downText}`}>
+                              5日 {formatSigned(item.return5d, '%')}
+                            </div>
+                          </div>
+                        ) : strategy === 'squeeze_breakout' ? (
+                          <div>
+                            <div className="font-semibold text-amber-300">
+                              帶寬 {item.bbWidth !== null ? `${item.bbWidth.toFixed(1)}%` : '--'}
+                            </div>
+                            <div className="text-[10px] text-sky-300">創20日新高</div>
+                          </div>
+                        ) : strategy === 'div_overbought' ? (
+                          <div>
+                            <div className="font-semibold text-emerald-300">
+                              K {item.kVal !== null ? item.kVal.toFixed(1) : '--'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">OBV 破10日線</div>
+                          </div>
+                        ) : strategy === 'up3_upper_shadow' ? (
+                          <div>
+                            <div className="font-semibold text-emerald-300">連漲 {item.upStreak} 日</div>
+                            <div className="text-[10px] text-amber-300">
+                              上影 {item.upperShadowPct !== null ? `${item.upperShadowPct.toFixed(1)}%` : '--'}
+                            </div>
+                          </div>
+                        ) : strategy === 'bear_mkt_up3' ? (
+                          <div>
+                            <div className="font-semibold text-emerald-300">連漲 {item.upStreak} 日</div>
+                            <div className={`text-[10px] ${(item.return5d ?? 0) > 0 ? colors.upText : 'text-slate-400'}`}>
+                              5日 {formatSigned(item.return5d, '%')}
+                            </div>
+                          </div>
+                        ) : strategy === 'value_div' ? (
                           <div>
                             <div className="font-semibold text-emerald-300">
                               {item.dividendYield !== null ? `${item.dividendYield.toFixed(2)}%` : '--'}
@@ -790,7 +1356,11 @@ export function ScreenerPanel({
 
                       {/* Dynamic Secondary Metric Column + TDCC Whale % */}
                       <td className="py-2 px-2 text-right hidden sm:table-cell">
-                        {strategy === 'co_buy' ? (
+                        {strategy === 'oversold_inst' ? (
+                          <div className={`font-semibold ${item.total2d > 0 ? colors.upText : colors.downText}`}>
+                            {formatSignedInt(item.total2d)}
+                          </div>
+                        ) : strategy === 'co_buy' ? (
                           <div className={`font-semibold ${coBuyToday > 0 ? colors.upText : colors.downText}`}>
                             {formatSignedInt(coBuyToday)}
                           </div>

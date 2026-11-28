@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, BarChart3, Layers, Radio, RefreshCw, Sparkles } from 'lucide-react'
+import { Activity, BarChart3, Layers, Radar, Radio, RefreshCw, Sparkles } from 'lucide-react'
 import {
+  clearAlerts,
+  fetchAlerts,
   fetchChips,
   fetchHistory,
   fetchMarketIndices,
   fetchQuotes,
   fetchWatchlist,
+  saveAlertConfig,
   saveWatchlist,
+  triggerAlertScan,
+  triggerTestAlert,
 } from './api'
+import { AlertsPanel } from './components/AlertsPanel'
 import { ChipsPanel } from './components/ChipsPanel'
 import { LiveScreenerPanel } from './components/LiveScreenerPanel'
 import { MarketIndices } from './components/MarketIndices'
@@ -16,6 +22,9 @@ import { SearchBar } from './components/SearchBar'
 import { StockChart } from './components/StockChart'
 import { Watchlist } from './components/Watchlist'
 import type {
+  AlertConfig,
+  AlertEvent,
+  AlertsResponse,
   ColorMode,
   StockChips,
   StockHistory,
@@ -69,9 +78,15 @@ export default function App() {
   const [quotesMap, setQuotesMap] = useState<Record<string, StockQuote>>({})
   const [quotesLoading, setQuotesLoading] = useState(true)
 
-  const [activePage, setActivePage] = useState<'dashboard' | 'live' | 'screener'>('dashboard')
+  const [activePage, setActivePage] = useState<'dashboard' | 'live' | 'screener' | 'alerts'>('dashboard')
   const [selectedSymbol, setSelectedSymbol] = useState<string>('2330.TW')
   const [detailTab, setDetailTab] = useState<'chart' | 'chips'>('chart')
+
+  // Proactive monitor feed state
+  const [alertsData, setAlertsData] = useState<AlertsResponse | null>(null)
+  const [unreadAlerts, setUnreadAlerts] = useState<number>(0)
+  const seenAlertIdsRef = useRef<Set<string>>(new Set())
+  const alertsInitializedRef = useRef<boolean>(false)
 
   const [range, setRange] = useState<TimeRange>('3mo')
   const [history, setHistory] = useState<StockHistory | null>(null)
@@ -181,6 +196,67 @@ export default function App() {
   useEffect(() => {
     loadMarketData(allSymbols)
   }, [allSymbols, loadMarketData])
+
+  const syncAlertFeed = useCallback(
+    (incoming: AlertEvent[]) => {
+      if (!alertsInitializedRef.current) {
+        for (const ev of incoming) seenAlertIdsRef.current.add(ev.id)
+        alertsInitializedRef.current = true
+        return
+      }
+      const fresh = incoming.filter((ev) => !seenAlertIdsRef.current.has(ev.id))
+      if (fresh.length === 0) return
+      for (const ev of fresh) seenAlertIdsRef.current.add(ev.id)
+      if (activePage !== 'alerts') {
+        setUnreadAlerts((n) => n + fresh.length)
+      }
+    },
+    [activePage]
+  )
+
+  // Poll backend alert feed lightly every 20s (in-memory read, zero extra TWSE calls)
+  useEffect(() => {
+    let cancelled = false
+    const poll = () => {
+      fetchAlerts()
+        .then((res) => {
+          if (cancelled) return
+          setAlertsData(res)
+          syncAlertFeed(res.alerts)
+        })
+        .catch(() => {})
+    }
+    poll()
+    const id = setInterval(poll, 20_000)
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
+  }, [syncAlertFeed])
+
+  const handleUpdateAlertConfig = async (next: AlertConfig) => {
+    const res = await saveAlertConfig(next)
+    setAlertsData(res)
+  }
+
+  const handleScanAlertsNow = async () => {
+    const res = await triggerAlertScan(true)
+    setAlertsData(res)
+    syncAlertFeed(res.alerts)
+  }
+
+  const handleTestAlert = async () => {
+    const res = await triggerTestAlert()
+    setAlertsData(res)
+    syncAlertFeed(res.alerts)
+  }
+
+  const handleClearAlerts = async () => {
+    const res = await clearAlerts()
+    setAlertsData(res)
+    setUnreadAlerts(0)
+    seenAlertIdsRef.current.clear()
+  }
 
   // Real-time auto refresh every 15 seconds (paused while on Live/Post-market Screener to avoid competing TWSE requests)
   useEffect(() => {
@@ -387,8 +463,8 @@ export default function App() {
                 TWSE 即時連線
               </span>
 
-              {/* Primary Page Navigation: 看盤 / 即時選股 / 盤後選股 */}
-              <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936] shrink-0">
+              {/* Primary Page Navigation: 看盤 / 即時選股 / 盤後選股 / 主動監控 */}
+              <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936] shrink-0 overflow-x-auto no-scrollbar">
                 <button
                   type="button"
                   onClick={() => setActivePage('dashboard')}
@@ -424,6 +500,26 @@ export default function App() {
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   盤後選股
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePage('alerts')
+                    setUnreadAlerts(0)
+                  }}
+                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    activePage === 'alerts'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <Radar className="w-3.5 h-3.5" />
+                  主動監控
+                  {unreadAlerts > 0 && activePage !== 'alerts' && (
+                    <span className="ml-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
+                      {unreadAlerts > 9 ? '9+' : unreadAlerts}
+                    </span>
+                  )}
                 </button>
               </nav>
             </div>
@@ -478,7 +574,20 @@ export default function App() {
       </header>
 
       <main className="max-w-[1440px] mx-auto px-3 sm:px-5 pt-3 space-y-3">
-        {activePage === 'live' ? (
+        {activePage === 'alerts' ? (
+          <AlertsPanel
+            data={alertsData}
+            quotesMap={quotesMap}
+            watchlistSymbols={allSymbols}
+            colorMode={colorMode}
+            onUpdateConfig={handleUpdateAlertConfig}
+            onScanNow={handleScanAlertsNow}
+            onTestAlert={handleTestAlert}
+            onClearAlerts={handleClearAlerts}
+            onSelectSymbol={handleSelectFromScreener}
+            onAddToWatchlist={(sym) => handleAddSymbol(sym, false)}
+          />
+        ) : activePage === 'live' ? (
           <LiveScreenerPanel
             colorMode={colorMode}
             existingSymbols={allSymbols}

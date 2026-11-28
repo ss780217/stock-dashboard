@@ -130,6 +130,12 @@ export interface WatchlistGroup {
 }
 
 export type ScreenerStrategy =
+  | 'triple_oversold'
+  | 'oversold_inst'
+  | 'squeeze_breakout'
+  | 'div_overbought'
+  | 'up3_upper_shadow'
+  | 'bear_mkt_up3'
   | 'turnover'
   | 'institutional'
   | 'trust_first'
@@ -161,9 +167,12 @@ export interface ScreenerItem {
   trust5d: number
   dealer5d: number
   total5d: number
+  total2d: number
   foreignStreak: number
   trustStreak: number
   totalStreak: number
+  downStreak: number
+  upStreak: number
   instBuyPct: number
   trustBuyPct: number
   trustTodayValueWan: number
@@ -174,15 +183,47 @@ export interface ScreenerItem {
   dividendYield: number | null
   pb: number | null
   whaleOver400Pct: number | null
+  rsi14: number | null
+  kVal: number | null
+  bbWidth: number | null
+  obvWeak: boolean
+  upperShadowPct: number | null
+  isTripleOversold: boolean
+  isOversoldInst: boolean
+  isSqueezeBreakout: boolean
+  isDivOverbought: boolean
+  isUp3UpperShadow: boolean
+  isBearMktUp3: boolean
+  nextDayDate?: string | null
+  nextDayReturnPct?: number | null
+  after5dReturnPct?: number | null
+  after5dDays?: number | null
+}
+
+export interface ScreenerForwardSummary {
+  nextDayDate: string | null
+  nextDayCount: number
+  nextDayWinRate: number | null
+  nextDayDropRate?: number | null
+  nextDayAvgPct: number | null
+  after5dCount: number
+  after5dWinRate: number | null
+  after5dDropRate?: number | null
+  after5dAvgPct: number | null
+  after5dLabel: string
 }
 
 export interface ScreenerResponse {
   asOfDate: string
+  requestedDate?: string | null
+  isHistorical?: boolean
   tradingDays: string[]
   totalScanned: number
   marketReturn5d: number | null
+  marketAboveMa20: boolean | null
   strategy: ScreenerStrategy
   counts: Record<ScreenerStrategy, number>
+  forwardSummary?: ScreenerForwardSummary | null
   results: ScreenerItem[]
 }
 
@@ -220,4 +261,70 @@ export interface LiveScreenerResponse {
   strategy: LiveScreenerStrategy
   counts: Record<LiveScreenerStrategy, number>
   results: LiveScreenerItem[]
+}
+
+export interface PriceTarget {
+  id: string
+  symbol: string
+  name: string
+  direction: 'above' | 'below'
+  targetPrice: number
+  enabled: boolean
+}
+
+export interface AlertRules {
+  watchlistChangePct: number
+  watchlistSwingPct: number
+  watchlistLimitAlert: boolean
+  mainstreamVolRatio: number
+  mainstreamMinGainPct: number
+  mainstreamLimitUp: boolean
+  largeBuyAlert: boolean
+  largeSellAlert: boolean
+  largeOrderMinWan: number
+}
+
+export interface AlertConfig {
+  enabled: boolean
+  intervalSeconds: number
+  cooldownMinutes: number
+  rules: AlertRules
+  priceTargets: PriceTarget[]
+}
+
+export type AlertSeverity = 'high' | 'medium' | 'info'
+
+export interface AlertEvent {
+  id: string
+  timestamp: number
+  timeText: string
+  symbol: string
+  code: string
+  name: string
+  category:
+    | 'price_target'
+    | 'limit'
+    | 'swing'
+    | 'volume_surge'
+    | 'change_pct'
+    | 'large_buy'
+    | 'large_sell'
+    | 'test'
+  badge: string
+  title: string
+  detail: string
+  price: number | null
+  changePercent: number | null
+  severity: AlertSeverity
+}
+
+export interface AlertsResponse {
+  config: AlertConfig
+  alerts: AlertEvent[]
+  status: {
+    isMarketOpen: boolean
+    marketStatus: string
+    lastScanAt: number | null
+    scanCount: number
+  }
 }

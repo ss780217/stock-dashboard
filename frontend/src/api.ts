@@ -1,4 +1,6 @@
 import type {
+  AlertConfig,
+  AlertsResponse,
   LiveScreenerResponse,
   LiveScreenerStrategy,
   ScreenerInvestor,
@@ -80,6 +82,7 @@ export async function fetchScreener(options: {
   minVolume: number
   excludeEtf: boolean
   onlyUp: boolean
+  asOf?: string | null
   refresh?: boolean
 }): Promise<ScreenerResponse> {
   const params = new URLSearchParams({
@@ -92,6 +95,9 @@ export async function fetchScreener(options: {
     only_up: String(options.onlyUp),
     refresh: String(Boolean(options.refresh)),
   })
+  if (options.asOf) {
+    params.set('as_of', options.asOf)
+  }
   const res = await fetch(`${API_BASE}/api/screener?${params.toString()}`)
   if (!res.ok) {
     const err = await res.json().catch(() => null)
@@ -117,5 +123,41 @@ export async function fetchLiveScreener(options: {
     const err = await res.json().catch(() => null)
     throw new Error(err?.detail || '無法載入即時選股資料')
   }
+  return res.json()
+}
+
+export async function fetchAlerts(): Promise<AlertsResponse> {
+  const res = await fetch(`${API_BASE}/api/alerts`)
+  if (!res.ok) throw new Error('無法載入主動監控狀態')
+  return res.json()
+}
+
+export async function saveAlertConfig(config: AlertConfig): Promise<AlertsResponse> {
+  const res = await fetch(`${API_BASE}/api/alerts/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(config),
+  })
+  if (!res.ok) throw new Error('無法儲存監控規則')
+  return res.json()
+}
+
+export async function triggerAlertScan(ignoreCooldown = true): Promise<AlertsResponse & { newCount: number }> {
+  const res = await fetch(`${API_BASE}/api/alerts/scan?ignore_cooldown=${String(ignoreCooldown)}`, {
+    method: 'POST',
+  })
+  if (!res.ok) throw new Error('立即掃描失敗')
+  return res.json()
+}
+
+export async function triggerTestAlert(): Promise<AlertsResponse> {
+  const res = await fetch(`${API_BASE}/api/alerts/test`, { method: 'POST' })
+  if (!res.ok) throw new Error('無法發送測試通知')
+  return res.json()
+}
+
+export async function clearAlerts(): Promise<AlertsResponse> {
+  const res = await fetch(`${API_BASE}/api/alerts`, { method: 'DELETE' })
+  if (!res.ok) throw new Error('無法清除警示紀錄')
   return res.json()
 }
