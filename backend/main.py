@@ -2208,6 +2208,148 @@ def _attach_forward_outcomes(items: list[dict[str, Any]], as_of_date: str) -> di
     return summary
 
 
+def _fetch_mops_month_rev(ym: tuple[int, int]) -> tuple[str, dict[str, dict[str, float | None]]]:
+    """Fetch a single month's official TWSE listed revenue table from MOPS (all ~1,000 stocks in 1 request)."""
+    import io as _io
+
+    y, m = ym
+    roc_y = y - 1911
+    key = f"{y:04d}-{m:02d}"
+    cache_key = f"mops_month_rev:{key}"
+    cached = _get_cache(cache_key, 43200)
+    if cached is not None:
+        return key, cached
+
+    url = f"https://mopsov.twse.com.tw/nas/t21/sii/t21sc03_{roc_y}_{m}_0.html"
+    try:
+        r = httpx.get(url, timeout=12.0, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            return key, {}
+        r.encoding = "big5"
+        dfs = pd.read_html(_io.StringIO(r.text))
+        out: dict[str, dict[str, float | None]] = {}
+        for df in dfs:
+            if df.shape[1] < 10 or len(df) < 2:
+                continue
+            for _, row in df.iterrows():
+                code = str(row.iloc[0]).strip()
+                if not (code.isdigit() and len(code) == 4):
+                    continue
+
+                def _pf(v: Any) -> float | None:
+                    if v is None or (isinstance(v, float) and math.isnan(v)):
+                        return None
+                    s = str(v).strip().replace(",", "").replace("%", "")
+                    if not s or s in ("-", "--", "不適用", "nan", "None"):
+                        return None
+                    try:
+                        return float(s)
+                    except ValueError:
+                        return None
+
+                rev = _pf(row.iloc[2])
+                mom = _pf(row.iloc[5])
+                yoy = _pf(row.iloc[6])
+                if rev is not None and rev > 0:
+                    out[code] = {"rev": rev, "mom": mom, "yoy": yoy}
+        if out:
+            _set_cache(cache_key, out)
+        return key, out
+    except Exception:
+        return key, {}
+
+
+def _load_monthly_revenue_map(as_of: str | None = None) -> dict[str, dict[str, Any]]:
+    """
+    Build zero-lookahead monthly revenue features for all TWSE listed stocks up to as_of.
+    Taiwan statutory announcement deadline is the 10th of M+1, so Month M revenue is only
+    considered publicly known starting on the 11th of Month M+1.
+    """
+    if as_of:
+        try:
+            ref_dt = datetime.strptime(as_of, "%Y-%m-%d").date()
+        except ValueError:
+            ref_dt = datetime.now(TW_TZ).date()
+    else:
+        ref_dt = datetime.now(TW_TZ).date()
+
+    # Determine latest publicly announced revenue month (zero-lookahead)
+    y, m = ref_dt.year, ref_dt.month
+    shift = 1 if ref_dt.day >= 11 else 2
+    for _ in range(shift):
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+
+    latest_ym = f"{y:04d}-{m:02d}"
+    map_cache_key = f"mops_rev_features:{latest_ym}"
+    cached_map = _get_cache(map_cache_key, 43200)
+    if cached_map is not None:
+        return cached_map
+
+    # Fetch 13 months ending at latest_ym (latest month + 12 prior months for 12M high check)
+    months: list[tuple[int, int]] = []
+    cy, cm = y, m
+    for _ in range(13):
+        months.append((cy, cm))
+        cm -= 1
+        if cm == 0:
+            cm = 12
+            cy -= 1
+    months.reverse()
+
+    # Load/update lightweight disk cache so restarts are instant
+    disk_file = Path(__file__).resolve().parent / "data" / "mops_rev_cache.json"
+    disk_data: dict[str, dict[str, dict[str, float | None]]] = {}
+    if disk_file.exists():
+        try:
+            disk_data = json.loads(disk_file.read_text(encoding="utf-8"))
+        except Exception:
+            disk_data = {}
+
+    missing = [ym for ym in months if f"{ym[0]:04d}-{ym[1]:02d}" not in disk_data]
+    if missing:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for key, data in pool.map(_fetch_mops_month_rev, missing):
+                if data:
+                    disk_data[key] = data
+        try:
+            disk_file.parent.mkdir(parents=True, exist_ok=True)
+            disk_file.write_text(json.dumps(disk_data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    month_keys = [f"{yy:04d}-{mm:02d}" for yy, mm in months]
+    latest_data = disk_data.get(latest_ym) or {}
+    if not latest_data:
+        return {}
+
+    features: dict[str, dict[str, Any]] = {}
+    prior_keys = month_keys[:-1]
+    for code, rec in latest_data.items():
+        rev = rec.get("rev")
+        yoy = rec.get("yoy")
+        mom = rec.get("mom")
+        prior_revs = [
+            float(disk_data[pk][code]["rev"])
+            for pk in prior_keys
+            if pk in disk_data and code in disk_data[pk] and disk_data[pk][code].get("rev") is not None
+        ]
+        is_12m_high = bool(len(prior_revs) >= 10 and rev is not None and float(rev) > max(prior_revs))
+        is_rev_high_yoy20 = bool(is_12m_high and yoy is not None and float(yoy) >= 20.0)
+        features[code] = {
+            "revYm": latest_ym,
+            "revYoyPct": round(float(yoy), 1) if yoy is not None else None,
+            "revMomPct": round(float(mom), 1) if mom is not None else None,
+            "isRev12mHigh": is_12m_high,
+            "isRevHighYoy20": is_rev_high_yoy20,
+        }
+
+    _set_cache(map_cache_key, features)
+    return features
+
+
 def _load_screener_universe(force_refresh: bool = False, as_of: str | None = None) -> dict[str, Any]:
     """Fetch last 6 TWSE trading days up to as_of + BWIBBU valuation + TDCC whale % for full-market screening."""
     cache_key = f"tw_screener_universe:{as_of or 'latest'}"
@@ -2237,6 +2379,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
         f_bwibbu = pool.submit(_load_bwibbu_map)
         f_whale = pool.submit(_load_tdcc_over400_map)
         f_sector = pool.submit(_load_sector_map)
+        f_rev = pool.submit(_load_monthly_revenue_map, as_of)
         f_mkt = pool.submit(_fetch_taiex_regime, as_of)
         f_sox = pool.submit(_fetch_sox_regime, as_of)
 
@@ -2251,6 +2394,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
         bwibbu_map = f_bwibbu.result()
         whale_map = f_whale.result()
         sector_map = f_sector.result()
+        rev_map = f_rev.result()
         market_ret_5d, market_above_ma20 = f_mkt.result()
         sox_ret_5d, sox_above_ma20 = f_sox.result()
 
@@ -2450,6 +2594,11 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 "isMarginInstBuy": is_margin_inst_buy,
                 "isMarginFlushOversold": is_margin_flush_oversold,
                 "isHighMarginSurge": is_high_margin_surge,
+                "revYm": (rev_map.get(code) or {}).get("revYm"),
+                "revYoyPct": (rev_map.get(code) or {}).get("revYoyPct"),
+                "revMomPct": (rev_map.get(code) or {}).get("revMomPct"),
+                "isRev12mHigh": bool((rev_map.get(code) or {}).get("isRev12mHigh", False)),
+                "isRevHighYoy20": bool((rev_map.get(code) or {}).get("isRevHighYoy20", False)),
             }
         )
 
@@ -2609,7 +2758,7 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 def get_screener(
     strategy: str = Query(
         "ai_bull",
-        pattern="^(ai_bull|ai_bear|margin_triple_buy|margin_inst_buy|margin_flush_oversold|high_margin_surge|triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
+        pattern="^(ai_bull|ai_bear|rev_12m_high|margin_triple_buy|margin_inst_buy|margin_flush_oversold|high_margin_surge|triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
     ),
     investor: str = Query("total", pattern="^(total|foreign|trust)$"),
     min_streak: int = Query(3, ge=1, le=6),
@@ -2635,6 +2784,7 @@ def get_screener(
 
     ai_bull_matches = [it for it in base_items if (it.get("aiScore") or 0) >= 4]
     ai_bear_matches = [it for it in base_items if (it.get("aiScore") or 0) <= -3]
+    rev_12m_high_matches = [it for it in base_items if it.get("isRevHighYoy20")]
     margin_triple_buy_matches = [it for it in base_items if it["isMarginTripleBuy"]]
     margin_inst_buy_matches = [it for it in base_items if it["isMarginInstBuy"]]
     margin_flush_oversold_matches = [it for it in base_items if it["isMarginFlushOversold"]]
@@ -2676,6 +2826,12 @@ def get_screener(
         filtered = sorted(
             ai_bear_matches,
             key=lambda x: (-(x.get("aiScore") or 0), x["marginUtilPct"] or 0, x["return5d"] or 0),
+            reverse=True,
+        )
+    elif strategy == "rev_12m_high":
+        filtered = sorted(
+            rev_12m_high_matches,
+            key=lambda x: (x.get("revYoyPct") or -999, x["total5d"], x["tradeValue"]),
             reverse=True,
         )
     elif strategy == "margin_triple_buy":
@@ -2799,6 +2955,7 @@ def get_screener(
         "counts": {
             "ai_bull": len(ai_bull_matches),
             "ai_bear": len(ai_bear_matches),
+            "rev_12m_high": len(rev_12m_high_matches),
             "margin_triple_buy": len(margin_triple_buy_matches),
             "margin_inst_buy": len(margin_inst_buy_matches),
             "margin_flush_oversold": len(margin_flush_oversold_matches),

@@ -188,6 +188,7 @@ export interface WatchlistGroup {
 export type ScreenerStrategy =
   | 'ai_bull'
   | 'ai_bear'
+  | 'rev_12m_high'
   | 'margin_triple_buy'
   | 'margin_inst_buy'
   | 'margin_flush_oversold'
@@ -278,6 +279,11 @@ export interface ScreenerItem {
   isMarginInstBuy?: boolean
   isMarginFlushOversold?: boolean
   isHighMarginSurge?: boolean
+  revYm?: string | null
+  revYoyPct?: number | null
+  revMomPct?: number | null
+  isRev12mHigh?: boolean
+  isRevHighYoy20?: boolean
   nextDayDate?: string | null
   nextDayReturnPct?: number | null
   after5dReturnPct?: number | null

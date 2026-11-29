@@ -102,6 +102,19 @@ const QUANT_COMBO_TABS: {
       usage: '樣本數最充足且表現最穩定，抓散戶停損洗淨後的 5 日反彈波段。',
     },
   },
+  {
+    key: 'rev_12m_high',
+    label: '營收創12M新高',
+    winBadge: '20日均 +5.41%',
+    desc: '【20日月波段基本面】官方 MOPS 最新月營收創近 12 個月新高且年增 YoY ≥ +20%，EXP-009 2年期實測 20 日均報翻倍 (+5.41% vs 基準 +2.72%)',
+    icon: Trophy,
+    guide: {
+      title: '營收創12M新高（EXP-009 2年期回測 20日淨勝 57.9% / 淨均報 +5.41%）',
+      formula: '最新已公布官方月營收（嚴格 11 號後生效）創近 12 個月新高 ＋ 年增率 YoY ≥ +20%。',
+      meaning: '短線 5 日無超額勝率，但持有 20 個交易日（月波段）多頭盤 58.2% / 空頭盤 57.1% 雙盤打敗基準，報酬為隨機買進（+2.72%）的 2 倍（n=782）。',
+      usage: '適合中線波段（約 1 個月）基本面選股，不建議當成隔日沖或 5 日短線訊號。',
+    },
+  },
 ]
 
 const BEARISH_COMBO_TABS: {
@@ -282,6 +295,7 @@ export function ScreenerPanel({
     (item: ScreenerItem) => {
       if (strategy === 'ai_bull') return (item.aiScore ?? 0) * 1000 + item.total5d
       if (strategy === 'ai_bear') return -(item.aiScore ?? 0) * 1000 + (item.marginUtilPct ?? 0)
+      if (strategy === 'rev_12m_high') return item.revYoyPct ?? -Infinity
       if (strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold') return -(item.marginChgPct ?? 0)
       if (strategy === 'margin_inst_buy') return (item.marginDownStreak ?? 0) * 100 - (item.kVal ?? 99)
       if (strategy === 'high_margin_surge') return item.marginUtilPct ?? -Infinity
@@ -351,7 +365,15 @@ export function ScreenerPanel({
             text: '與個股頁完全同源的量化實證評分（≥+4 強烈偏多 / ≤-3 高檔警戒）；滑鼠移至分數上可展開完整加減分細項。',
           },
         }
-      : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
+      : strategy === 'rev_12m_high'
+        ? {
+            label: '營收 YoY / MoM',
+            guide: {
+              title: '最新官方月營收年增率 / 月增率（MOPS）',
+              text: '上方為最新已公布月份營收年增率 YoY%；下方為所屬月份與月增率 MoM%（皆為創近 12 個月新高且 YoY≥20% 標的）。',
+            },
+          }
+        : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
       ? {
           label: '融資急減 / KD-K',
           guide: {
@@ -1063,6 +1085,28 @@ export function ScreenerPanel({
                               {item.isHotSector ? `🔥 ${item.sector}` : item.sector}
                             </span>
                           )}
+                          {item.isRev12mHigh && strategy !== 'rev_12m_high' ? (
+                            <span
+                              title={`官方 ${item.revYm ?? ''} 月營收創近12個月新高（YoY ${formatSigned(item.revYoyPct, '%', 1)} / MoM ${formatSigned(item.revMomPct, '%', 1)}）`}
+                              className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-200 border border-sky-400/35"
+                            >
+                              營收新高{item.revYoyPct != null ? ` ${formatSigned(item.revYoyPct, '%', 0)}` : ''}
+                            </span>
+                          ) : item.revYoyPct != null && item.revYoyPct >= 30 && strategy !== 'rev_12m_high' ? (
+                            <span
+                              title={`官方 ${item.revYm ?? ''} 月營收年增 ${formatSigned(item.revYoyPct, '%', 1)}`}
+                              className="hidden md:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/25"
+                            >
+                              營收{formatSigned(item.revYoyPct, '%', 0)}
+                            </span>
+                          ) : item.revYoyPct != null && item.revYoyPct <= -20 ? (
+                            <span
+                              title={`官方 ${item.revYm ?? ''} 月營收年減 ${formatSigned(item.revYoyPct, '%', 1)}`}
+                              className="hidden md:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25"
+                            >
+                              營收{formatSigned(item.revYoyPct, '%', 0)}
+                            </span>
+                          ) : null}
                           {item.isTrustFirstBuy && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/35">
                               投信首買
@@ -1154,6 +1198,16 @@ export function ScreenerPanel({
                               {(item.aiScore ?? 0) > 0 ? `+${item.aiScore}` : item.aiScore}分 · {item.aiBadge}
                             </div>
                           </InfoTooltip>
+                        ) : strategy === 'rev_12m_high' ? (
+                          <div>
+                            <div className="font-bold font-mono text-rose-300">
+                              YoY {formatSigned(item.revYoyPct, '%', 1)}
+                            </div>
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              {item.revYm ? `${item.revYm.slice(5)}月 ` : ''}
+                              MoM {formatSigned(item.revMomPct, '%', 1)}
+                            </div>
+                          </div>
                         ) : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold' ? (
                           <div>
                             <div className="font-semibold text-amber-300">
