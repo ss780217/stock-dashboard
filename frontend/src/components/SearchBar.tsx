@@ -56,22 +56,22 @@ export function SearchBar({ currentGroupName, existingSymbols, onAdd }: SearchBa
   }
 
   return (
-    <div ref={containerRef} className="relative w-full lg:w-64 xl:w-72">
+    <div ref={containerRef} className="relative w-full">
       <div className="relative flex items-center">
-        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 pointer-events-none" />
+        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
         <input
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onFocus={() => results.length > 0 && setOpen(true)}
-          placeholder={`新增台股至「${currentGroupName}」：2330、聯發科...`}
-          className="w-full pl-8 pr-8 py-1.5 text-xs sm:text-sm rounded-lg bg-[#131722] border border-[#2a3142] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 transition-colors"
+          placeholder={`新增至「${currentGroupName}」：2330、聯發科...`}
+          className="w-full pl-7 pr-7 py-1 text-xs rounded-md bg-[#0b0e11] border border-[#2a3142] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 transition-colors"
         />
-        {loading && <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin absolute right-3" />}
+        {loading && <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin absolute right-2.5" />}
       </div>
 
       {open && (
-        <div className="absolute left-0 right-0 mt-1.5 rounded-lg bg-[#131722] border border-[#2f374a] shadow-2xl shadow-black/70 overflow-hidden z-50 max-h-80 overflow-y-auto">
+        <div className="absolute right-0 mt-1.5 w-full min-w-[260px] rounded-lg bg-[#131722] border border-[#2f374a] shadow-2xl shadow-black/70 overflow-hidden z-50 max-h-80 overflow-y-auto">
           {results.length === 0 ? (
             <div className="px-3.5 py-3 text-xs text-slate-400">找不到符合「{query}」的台股</div>
           ) : (

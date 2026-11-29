@@ -1242,6 +1242,13 @@ def get_history(
     # RSI (14)
     df["RSI14"] = _compute_rsi(close, 14)
 
+    # KD (9, 3, 3)
+    low9 = df["Low"].rolling(window=9).min()
+    high9 = df["High"].rolling(window=9).max()
+    rsv = ((close - low9) / (high9 - low9).replace(0, float("nan"))) * 100.0
+    df["KD_K"] = rsv.ewm(alpha=1 / 3, adjust=False).mean()
+    df["KD_D"] = df["KD_K"].ewm(alpha=1 / 3, adjust=False).mean()
+
     # MACD (12, 26, 9)
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -1260,6 +1267,8 @@ def get_history(
     bb_upper: list[dict[str, Any]] = []
     bb_lower: list[dict[str, Any]] = []
     rsi14: list[dict[str, Any]] = []
+    kd_k: list[dict[str, Any]] = []
+    kd_d: list[dict[str, Any]] = []
     macd_dif: list[dict[str, Any]] = []
     macd_dea: list[dict[str, Any]] = []
     macd_hist: list[dict[str, Any]] = []
@@ -1284,6 +1293,8 @@ def get_history(
             ("BB_UPPER", bb_upper),
             ("BB_LOWER", bb_lower),
             ("RSI14", rsi14),
+            ("KD_K", kd_k),
+            ("KD_D", kd_d),
             ("MACD_DIF", macd_dif),
             ("MACD_DEA", macd_dea),
             ("MACD_HIST", macd_hist),
@@ -1291,6 +1302,123 @@ def get_history(
             val = _safe_float(row[col])
             if val is not None:
                 target.append({"time": d, "value": round(val, 2)})
+
+    # Compute Key Levels (BIAS20, 20D range position %, volRatio, latest KD)
+    key_levels: dict[str, Any] | None = None
+    if len(candles) >= 5:
+        last_c = candles[-1]["close"]
+        last_ma20 = ma20[-1]["value"] if ma20 else None
+        bias20_pct = (
+            round(((last_c - last_ma20) / last_ma20) * 100.0, 2)
+            if last_ma20 is not None and last_ma20 > 0
+            else None
+        )
+        recent20 = candles[-20:]
+        high20 = max(x["high"] for x in recent20)
+        low20 = min(x["low"] for x in recent20)
+        pos20_pct = (
+            round(((last_c - low20) / (high20 - low20)) * 100.0, 1)
+            if high20 > low20
+            else 50.0
+        )
+        vol_now = volumes[-1]["value"] if volumes else 0
+        prior_v5 = [x["value"] for x in volumes[-6:-1] if x["value"] > 0]
+        vol_ratio = round(vol_now / (sum(prior_v5) / len(prior_v5)), 2) if prior_v5 else None
+        key_levels = {
+            "ma20": last_ma20,
+            "bias20Pct": bias20_pct,
+            "high20": round(high20, 2),
+            "low20": round(low20, 2),
+            "pos20Pct": pos20_pct,
+            "volRatio": vol_ratio,
+            "kVal": kd_k[-1]["value"] if kd_k else None,
+            "dVal": kd_d[-1]["value"] if kd_d else None,
+        }
+
+    # Build Stock Quant Meta (Sector + v1.0 Certified Signals from cached screener universe & daily df)
+    quant_meta: dict[str, Any] | None = None
+    if not is_index:
+        code = _bare_code(sym)
+        sector_name = _load_sector_map().get(code, "")
+        is_hot_sec = False
+        is_weak_sec = False
+        signals: list[dict[str, str]] = []
+
+        uni_cached = _get_cache("tw_screener_universe:latest", SCREENER_TTL)
+        matched_it = None
+        if uni_cached:
+            for it in uni_cached.get("items", []):
+                if it.get("code") == code:
+                    matched_it = it
+                    break
+
+        if matched_it:
+            sector_name = matched_it.get("sector") or sector_name
+            is_hot_sec = bool(matched_it.get("isHotSector", False))
+            is_weak_sec = bool(matched_it.get("isWeakSector", False))
+            if matched_it.get("isMarginTripleBuy"):
+                signals.append({"key": "margin_triple_buy", "label": "三維極致抄底", "side": "bull", "detail": "v1.0 5日淨勝 73.3%：融資急減＋法人近2日買超＋KD超賣"})
+            elif matched_it.get("isMarginInstBuy"):
+                signals.append({"key": "margin_inst_buy", "label": "資減法人低接", "side": "bull", "detail": "v1.0 5日淨勝 68.4%：融資連減3日＋法人近5日買超＋KD超賣"})
+            elif matched_it.get("isMarginFlushOversold"):
+                signals.append({"key": "margin_flush_oversold", "label": "融資斷頭超賣", "side": "bull", "detail": "v1.0 5日淨勝 66.5%：融資急減＋KD超賣"})
+            if matched_it.get("isHighMarginSurge"):
+                signals.append({"key": "high_margin_surge", "label": "高融資急漲避雷", "side": "bear", "detail": "v1.0 5日跌率 63.2%：融資使用率≥40%且5日急漲≥8%"})
+            if matched_it.get("isBearMktUp3"):
+                signals.append({"key": "bear_mkt_up3", "label": "弱勢盤連漲誘多", "side": "bear", "detail": "v1.0 5日跌率 61.1%：大盤修正期間個股逆勢連漲≥3日"})
+            if matched_it.get("isDivOverbought"):
+                signals.append({"key": "div_overbought", "label": "高檔量價背離", "side": "bear", "detail": "v1.0 5日跌率 59.2%：KD(K>80)超買但OBV跌破10日線"})
+        else:
+            # Fallback local technical check for div_overbought even if screener cache isn't warm yet
+            try:
+                v_s = df["Volume"].astype(float)
+                obv_dir = close.diff().fillna(0.0).apply(lambda x: 1.0 if x > 0 else (-1.0 if x < 0 else 0.0))
+                obv_s = (obv_dir * v_s).cumsum()
+                obv_ma10_s = obv_s.rolling(10).mean()
+                k_now = kd_k[-1]["value"] if kd_k else None
+                obv_now = _safe_float(obv_s.iloc[-1])
+                obv_ma_now = _safe_float(obv_ma10_s.iloc[-1])
+                if k_now is not None and k_now > 80.0 and obv_now is not None and obv_ma_now is not None and obv_now < obv_ma_now:
+                    signals.append({"key": "div_overbought", "label": "高檔量價背離", "side": "bear", "detail": "v1.0 5日跌率 59.2%：KD(K>80)超買但OBV跌破10日線"})
+            except Exception:
+                pass
+
+        # Macro & local technical factors for EXP-008 calibrated scoring engine
+        mkt_above_ma20 = uni_cached.get("marketAboveMa20") if uni_cached else None
+        mkt_breadth_pct = uni_cached.get("marketBreadthPct") if uni_cached else None
+        if mkt_above_ma20 is None:
+            _, mkt_above_ma20 = _fetch_taiex_regime(None)
+
+        is_up3_local = bool(
+            len(candles) >= 4
+            and candles[-1]["close"] > candles[-2]["close"]
+            and candles[-2]["close"] > candles[-3]["close"]
+            and candles[-3]["close"] > candles[-4]["close"]
+        )
+        is_surge5d_local = bool(
+            len(candles) >= 6
+            and candles[-6]["close"] > 0
+            and ((candles[-1]["close"] - candles[-6]["close"]) / candles[-6]["close"]) * 100.0 >= 8.0
+        )
+        is_margin_flush = bool(
+            matched_it
+            and (matched_it.get("marginChgPct") or 0) <= -5.0
+            and (matched_it.get("marginChg") or 0) <= -200
+        )
+        is_high_margin_util = bool(matched_it and (matched_it.get("marginUtilPct") or 0) >= 40.0)
+
+        quant_meta = {
+            "sector": sector_name,
+            "isHotSector": is_hot_sec,
+            "isWeakSector": is_weak_sec,
+            "marketAboveMa20": mkt_above_ma20,
+            "marketBreadthPct": mkt_breadth_pct,
+            "isMarginFlush": is_margin_flush,
+            "isHighMarginUtil": is_high_margin_util,
+            "isUp3": is_up3_local,
+            "isSurge5d": is_surge5d_local,
+            "signals": signals,
+        }
 
     trading_date_list = [str(c["time"]) for c in candles]
     events, upcoming_events = _fetch_stock_events(sym, trading_date_list, ticker_obj)
@@ -1311,11 +1439,15 @@ def get_history(
         "bbUpper": bb_upper,
         "bbLower": bb_lower,
         "rsi14": rsi14,
+        "kdK": kd_k,
+        "kdD": kd_d,
         "macdDif": macd_dif,
         "macdDea": macd_dea,
         "macdHist": macd_hist,
         "events": events,
         "upcomingEvents": upcoming_events,
+        "keyLevels": key_levels,
+        "quantMeta": quant_meta,
     }
     _set_cache(base_cache_key, base_payload)
     return {**base_payload, "range": range, "initialBars": initial_bars}

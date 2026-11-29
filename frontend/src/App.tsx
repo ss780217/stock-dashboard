@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, BarChart3, Layers, Radar, Radio, RefreshCw, Sparkles } from 'lucide-react'
+import { Activity, BarChart3, Layers, Loader2, Radar, Radio, RefreshCw, Sparkles } from 'lucide-react'
 import {
   clearAlerts,
   fetchAlerts,
@@ -15,6 +15,7 @@ import {
 } from './api'
 import { AlertsPanel } from './components/AlertsPanel'
 import { ChipsPanel } from './components/ChipsPanel'
+import { InfoTooltip } from './components/InfoTooltip'
 import { LiveScreenerPanel } from './components/LiveScreenerPanel'
 import { MarketIndices } from './components/MarketIndices'
 import { ScreenerPanel } from './components/ScreenerPanel'
@@ -33,6 +34,7 @@ import type {
   WatchlistGroup,
 } from './types'
 import { formatLots, formatPrice, formatSigned, getTrendColors } from './utils/format'
+import { evaluateQuantVerdict } from './utils/quantEngine'
 
 const DEFAULT_GROUPS: WatchlistGroup[] = [
   {
@@ -289,6 +291,7 @@ export default function App() {
       if (showLoading) {
         setHistoryLoading(true)
         setHistoryError(null)
+        setHistory((prev) => (prev && prev.symbol.toUpperCase() === selectedSymbol.toUpperCase() ? prev : null))
       }
       fetchHistory(selectedSymbol, range)
         .then((d) => {
@@ -326,10 +329,16 @@ export default function App() {
     }
   }, [selectedSymbol, range])
 
-  // Fetch chips when chips tab is open or selectedSymbol changes
+  // Fetch chips whenever selectedSymbol changes (cached 2h on backend) so Ultimate AI Verdict has both tech & chips
   useEffect(() => {
-    if (!selectedSymbol || detailTab !== 'chips') return
+    if (!selectedSymbol || selectedSymbol.startsWith('^')) {
+      setChips(null)
+      setChipsLoading(false)
+      setChipsError(null)
+      return
+    }
     let cancelled = false
+    setChips(null)
     setChipsLoading(true)
     setChipsError(null)
     fetchChips(selectedSymbol)
@@ -348,7 +357,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [selectedSymbol, detailTab])
+  }, [selectedSymbol])
 
   const handleSelectStock = (q: StockQuote) => {
     setSelectedSymbol(q.symbol)
@@ -462,127 +471,98 @@ export default function App() {
     <div className="min-h-screen bg-[#0b0e11] text-[#eaecef] pb-8">
       {/* Top Navbar */}
       <header className="sticky top-0 z-40 bg-[#0b0e11]/95 backdrop-blur border-b border-[#1e2433]">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-7 h-7 rounded-md bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center shrink-0">
-                <Activity className="w-4 h-4 text-slate-950 stroke-[2.5]" />
-              </div>
-              <span className="font-bold text-sm sm:text-base tracking-tight text-white whitespace-nowrap shrink-0">
-                StockPulse <span className="text-sky-400">TW</span>
-              </span>
-              <span className="hidden xl:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 whitespace-nowrap shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                TWSE 即時連線
-              </span>
-
-              {/* Primary Page Navigation: 看盤 / 即時選股 / 盤後選股 / 主動監控 */}
-              <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936] shrink-0 overflow-x-auto no-scrollbar">
-                <button
-                  type="button"
-                  onClick={() => setActivePage('dashboard')}
-                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    activePage === 'dashboard'
-                      ? 'bg-sky-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  <BarChart3 className="w-3.5 h-3.5" />
-                  看盤
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActivePage('live')}
-                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    activePage === 'live'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  <Radio className="w-3.5 h-3.5" />
-                  即時選股
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActivePage('screener')}
-                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    activePage === 'screener'
-                      ? 'bg-sky-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  盤後選股
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActivePage('alerts')
-                    setUnreadAlerts(0)
-                  }}
-                  className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    activePage === 'alerts'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  <Radar className="w-3.5 h-3.5" />
-                  主動監控
-                  {unreadAlerts > 0 && activePage !== 'alerts' && (
-                    <span className="ml-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
-                      {unreadAlerts > 9 ? '9+' : unreadAlerts}
-                    </span>
-                  )}
-                </button>
-              </nav>
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-7 h-7 rounded-md bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center shrink-0">
+              <Activity className="w-4 h-4 text-slate-950 stroke-[2.5]" />
             </div>
+            <span className="font-bold text-sm sm:text-base tracking-tight text-white whitespace-nowrap shrink-0">
+              StockPulse <span className="text-sky-400">TW</span>
+            </span>
+            <span className="hidden xl:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 whitespace-nowrap shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              TWSE 即時連線
+            </span>
 
-            {/* Narrow/Medium (<1024px) right-aligned refresh button */}
-            <button
-              type="button"
-              onClick={() => loadMarketData(allSymbols, true)}
-              disabled={refreshing}
-              aria-label="重新整理"
-              className="lg:hidden flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#131722] border border-[#2a3142] text-slate-300 hover:border-sky-500/60 cursor-pointer shrink-0 tabular-nums"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
-              <span className="hidden sm:inline">
-                {lastUpdated
-                  ? lastUpdated.toLocaleTimeString('zh-TW', {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })
-                  : '更新'}
-              </span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 w-full lg:w-auto">
-            <SearchBar
-              currentGroupName={activeGroupName}
-              existingSymbols={allSymbols}
-              onAdd={handleAddSymbol}
-            />
-
-            <div className="hidden lg:flex items-center gap-1.5 shrink-0">
+            {/* Primary Page Navigation: 看盤 / 即時選股 / 盤後選股 / 主動監控 */}
+            <nav className="flex items-center gap-0.5 ml-1 bg-[#131722] p-0.5 rounded-lg border border-[#232936] shrink-0 overflow-x-auto no-scrollbar">
               <button
                 type="button"
-                onClick={() => loadMarketData(allSymbols, true)}
-                disabled={refreshing}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#131722] border border-[#2a3142] text-slate-300 hover:border-sky-500/60 cursor-pointer shrink-0 tabular-nums"
+                onClick={() => setActivePage('dashboard')}
+                className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  activePage === 'dashboard'
+                    ? 'bg-sky-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
-                {lastUpdated
-                  ? lastUpdated.toLocaleTimeString('zh-TW', {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })
-                  : '更新'}
+                <BarChart3 className="w-3.5 h-3.5" />
+                看盤
               </button>
-            </div>
+              <button
+                type="button"
+                onClick={() => setActivePage('live')}
+                className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  activePage === 'live'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                即時選股
+              </button>
+              <button
+                type="button"
+                onClick={() => setActivePage('screener')}
+                className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  activePage === 'screener'
+                    ? 'bg-sky-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                盤後選股
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActivePage('alerts')
+                  setUnreadAlerts(0)
+                }}
+                className={`flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  activePage === 'alerts'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Radar className="w-3.5 h-3.5" />
+                主動監控
+                {unreadAlerts > 0 && activePage !== 'alerts' && (
+                  <span className="ml-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
+                    {unreadAlerts > 9 ? '9+' : unreadAlerts}
+                  </span>
+                )}
+              </button>
+            </nav>
           </div>
+
+          <button
+            type="button"
+            onClick={() => loadMarketData(allSymbols, true)}
+            disabled={refreshing}
+            aria-label="重新整理"
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#131722] border border-[#2a3142] text-slate-300 hover:border-sky-500/60 cursor-pointer shrink-0 tabular-nums"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
+            <span className="hidden sm:inline">
+              {lastUpdated
+                ? lastUpdated.toLocaleTimeString('zh-TW', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })
+                : '更新'}
+            </span>
+          </button>
         </div>
       </header>
 
@@ -644,6 +624,13 @@ export default function App() {
               onRemoveStock={handleRemoveSymbol}
               onReorderStock={handleReorderStock}
               colorMode={colorMode}
+              searchSlot={
+                <SearchBar
+                  currentGroupName={activeGroupName}
+                  existingSymbols={allSymbols}
+                  onAdd={handleAddSymbol}
+                />
+              }
             />
           </div>
 
@@ -665,6 +652,65 @@ export default function App() {
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
                         {selectedQuote.source}
                       </span>
+                      {(() => {
+                        const freshHistory =
+                          history && history.symbol.toUpperCase() === selectedSymbol.toUpperCase() ? history : null
+                        return (
+                          <>
+                            {freshHistory?.quantMeta?.sector && (
+                              <InfoTooltip
+                                guide={{
+                                  title: `所屬產業：${freshHistory.quantMeta.sector}`,
+                                  verdict: freshHistory.quantMeta.isHotSector
+                                    ? `「${freshHistory.quantMeta.sector}」正處於台股近 5 日前 3 強勢風口！資金明顯往此族群集中，個股若技術與籌碼同步轉強，續航力與勝率顯著高於大盤。`
+                                    : freshHistory.quantMeta.isWeakSector
+                                      ? `「${freshHistory.quantMeta.sector}」目前落居近 5 日後 3 弱勢族群，整體板塊資金外流，操作宜偏保守、提防族群拖累補跌。`
+                                      : `「${freshHistory.quantMeta.sector}」目前表現居中，非當前最熱風口亦非最弱板塊，以個股自身技術與籌碼表現為主。`,
+                                  meaning: '2年期回測（EXP-007）：站在前 3 強勢風口族群的個股 10 日均報 +2.04%，明顯優於破線弱勢族群（-0.99%）。',
+                                }}
+                              >
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded border font-medium cursor-help ${
+                                    freshHistory.quantMeta.isHotSector
+                                      ? 'bg-[#f6465d]/15 text-rose-200 border-[#f6465d]/35'
+                                      : freshHistory.quantMeta.isWeakSector
+                                        ? 'bg-[#0ecb81]/10 text-emerald-300 border-[#0ecb81]/25'
+                                        : 'bg-[#1a2030] text-slate-300 border-[#262e40]'
+                                  }`}
+                                >
+                                  {freshHistory.quantMeta.isHotSector
+                                    ? `🔥 ${freshHistory.quantMeta.sector}`
+                                    : freshHistory.quantMeta.sector}
+                                </span>
+                              </InfoTooltip>
+                            )}
+                            {freshHistory?.quantMeta?.signals?.map((sig) => (
+                              <InfoTooltip
+                                key={sig.key}
+                                guide={{
+                                  title: `${sig.side === 'bull' ? '🏆 多方 v1.0 認證訊號' : '⚠️ 反比避雷 v1.0 警訊'}：${sig.label}`,
+                                  text: sig.detail,
+                                  usage:
+                                    sig.side === 'bull'
+                                      ? '已通過 Backtest Standard v1.0 嚴格回測（跨多空、扣 0.585% 成本），可納入 5 日波段觀察。'
+                                      : '高機率短線回檔警訊，有持股可留意減碼／獲利了結，切忌盲目追高。',
+                                }}
+                              >
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold cursor-help ${
+                                    sig.side === 'bull'
+                                      ? 'bg-amber-500/15 text-amber-200 border-amber-400/45'
+                                      : 'bg-emerald-500/15 text-emerald-200 border-emerald-400/45'
+                                  }`}
+                                >
+                                  {sig.side === 'bull' ? '🏆 ' : '⚠️ '}
+                                  {sig.label}
+                                </span>
+                              </InfoTooltip>
+                            ))}
+                          </>
+                        )
+                      })()}
                     </div>
 
                     <div className="flex items-baseline gap-2.5 mt-1.5 flex-wrap">
@@ -704,6 +750,82 @@ export default function App() {
                 </div>
               )}
 
+              {/* Ultimate Combined AI Verdict (EXP-008 Calibrated v1.0 Scoring Engine) */}
+              {selectedQuote && !selectedQuote.symbol.startsWith('^') && range !== '1d' && (() => {
+                const freshHistory =
+                  history && history.symbol.toUpperCase() === selectedSymbol.toUpperCase() && !history.isIntraday
+                    ? history
+                    : null
+                const freshChips =
+                  chips && chips.symbol.toUpperCase() === selectedSymbol.toUpperCase() ? chips : null
+
+                if (historyLoading || chipsLoading || !freshHistory) {
+                  return (
+                    <div className="rounded-lg bg-gradient-to-r from-amber-500/10 via-[#1b192b] to-violet-500/10 border border-amber-400/35 border-l-4 border-l-amber-400/70 px-3.5 py-3 flex items-center gap-2.5 text-xs text-amber-200/90">
+                      <Loader2 className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
+                      <span>
+                        正在載入 <strong className="text-white">{selectedQuote.name} ({selectedQuote.code})</strong> 技術與籌碼資料並計算 AI 終極總合結論...
+                      </span>
+                    </div>
+                  )
+                }
+
+                if (freshHistory.candles.length < 20) return null
+
+                const v = evaluateQuantVerdict(freshHistory, freshChips, false, selectedQuote.symbol)
+                const factorLines =
+                  v.factors.length > 0
+                    ? v.factors.map((f) => `${f.delta > 0 ? `+${f.delta}` : f.delta} ${f.label}`).join('；')
+                    : '目前無顯著加減分實證因子觸發。'
+
+                return (
+                  <div className="rounded-lg bg-gradient-to-r from-amber-500/15 via-[#1b192b] to-violet-500/15 border border-amber-400/45 border-l-4 border-l-amber-400 px-3.5 py-2.5 space-y-1.5 shadow-md shadow-amber-500/5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-amber-300 tracking-wide">✦ AI 終極總合結論</span>
+                        <InfoTooltip
+                          guide={{
+                            title: `EXP-008 實證校準評分：${v.score > 0 ? `+${v.score}` : v.score} 分（${v.badge}）`,
+                            verdict: v.histRef,
+                            formula: factorLines,
+                            meaning: '依 Backtest Standard v1.0（18,692 筆 1 年期全市場實測）校準：≥+4 分 68.0% 勝率、+2~+3 分 52.6%、0~+1 分 47.3%、-2~-1 分 37.3%、≤-3 分 30.3%（跌率 66.4%）。',
+                          }}
+                        >
+                          <span className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border font-bold cursor-help ${v.badgeStyle}`}>
+                            <span>{v.badge}</span>
+                            <span className="font-mono text-[10px] opacity-90">
+                              ({v.score > 0 ? `+${v.score}` : v.score}分)
+                            </span>
+                          </span>
+                        </InfoTooltip>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10px] text-slate-200 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded bg-[#0d1018]/85 border border-amber-400/25">
+                          技術：{v.techTag}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#0d1018]/85 border border-amber-400/25">
+                          籌碼：{v.chipsTag}
+                        </span>
+                        {freshHistory.quantMeta?.sector && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#0d1018]/85 border border-amber-400/25">
+                            族群：{freshHistory.quantMeta.isHotSector ? `🔥${freshHistory.quantMeta.sector}` : freshHistory.quantMeta.sector}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-xs text-slate-100 leading-relaxed">{v.summaryText}</p>
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] text-amber-200/70 pt-0.5">
+                      <span>{v.histRef}</span>
+                      {v.factors.length > 0 && (
+                        <span className="font-mono text-slate-400 truncate max-w-full">
+                          因子：{v.factors.map((f) => `${f.delta > 0 ? '+' : ''}${f.delta} ${f.label}`).slice(0, 3).join(' · ')}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )
+              })()}
+
               {/* Detail View Tabs: Technical Chart vs Chips Analysis */}
               <div className="flex items-center gap-1 border-b border-[#232936] pb-2">
                 <button
@@ -736,8 +858,8 @@ export default function App() {
               {detailTab === 'chart' ? (
                 <StockChart
                   quote={selectedQuote}
-                  history={history}
-                  loading={historyLoading}
+                  history={history && history.symbol.toUpperCase() === selectedSymbol.toUpperCase() ? history : null}
+                  loading={historyLoading || (Boolean(selectedSymbol) && (!history || history.symbol.toUpperCase() !== selectedSymbol.toUpperCase()))}
                   error={historyError}
                   range={range}
                   onRangeChange={setRange}
@@ -745,7 +867,7 @@ export default function App() {
                 />
               ) : (
                 <ChipsPanel
-                  chips={chips}
+                  chips={chips && chips.symbol.toUpperCase() === selectedSymbol.toUpperCase() ? chips : null}
                   loading={chipsLoading}
                   error={chipsError}
                   colorMode={colorMode}

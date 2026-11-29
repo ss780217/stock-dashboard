@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
 export interface TooltipGuide {
   title: string
+  verdict?: string
   formula?: string
   meaning?: string
   usage?: string
@@ -96,6 +97,12 @@ export function InfoTooltip({
       className="z-50 pointer-events-none rounded-lg bg-[#0d111a]/98 border border-[#2f3950] shadow-2xl p-3 text-left text-[11px] leading-relaxed text-slate-200 font-normal whitespace-normal"
     >
       <div className="font-semibold text-sky-300 text-xs mb-1.5">{guide.title}</div>
+      {guide.verdict && (
+        <div className="mb-2 rounded-md bg-sky-500/12 border border-sky-400/35 px-2 py-1.5 text-slate-100">
+          <span className="text-sky-300 font-semibold">✦ AI 判讀：</span>
+          <span>{guide.verdict}</span>
+        </div>
+      )}
       {guide.text && <p className="text-slate-300">{guide.text}</p>}
       {guide.formula && (
         <div className="mb-1.5">

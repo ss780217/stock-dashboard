@@ -1,7 +1,7 @@
 export type ColorMode = 'tw' | 'us' // 'tw' = 紅漲綠跌, 'us' = 綠漲紅跌
 export type TimeRange = '1d' | '1mo' | '3mo' | '6mo' | '1y' | '2y'
 export type ChartType = 'candlestick' | 'line'
-export type SubIndicator = 'vol' | 'rsi' | 'macd'
+export type SubIndicator = 'vol' | 'kd' | 'rsi' | 'macd'
 export type ChartTime = string | number
 
 export interface OrderBookLevel {
@@ -70,6 +70,37 @@ export interface ChartEvent {
   detail: string
 }
 
+export interface StockKeyLevels {
+  ma20: number | null
+  bias20Pct: number | null
+  high20: number
+  low20: number
+  pos20Pct: number
+  volRatio: number | null
+  kVal: number | null
+  dVal: number | null
+}
+
+export interface StockQuantSignal {
+  key: string
+  label: string
+  side: 'bull' | 'bear'
+  detail: string
+}
+
+export interface StockQuantMeta {
+  sector: string
+  isHotSector: boolean
+  isWeakSector: boolean
+  marketAboveMa20?: boolean | null
+  marketBreadthPct?: number | null
+  isMarginFlush?: boolean
+  isHighMarginUtil?: boolean
+  isUp3?: boolean
+  isSurge5d?: boolean
+  signals: StockQuantSignal[]
+}
+
 export interface StockHistory {
   symbol: string
   range: TimeRange
@@ -88,11 +119,15 @@ export interface StockHistory {
   bbUpper: LinePoint[]
   bbLower: LinePoint[]
   rsi14: LinePoint[]
+  kdK?: LinePoint[]
+  kdD?: LinePoint[]
   macdDif: LinePoint[]
   macdDea: LinePoint[]
   macdHist: LinePoint[]
   events?: ChartEvent[]
   upcomingEvents?: ChartEvent[]
+  keyLevels?: StockKeyLevels | null
+  quantMeta?: StockQuantMeta | null
 }
 
 export interface InstitutionalRow {

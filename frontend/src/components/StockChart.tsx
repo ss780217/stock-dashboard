@@ -12,6 +12,7 @@ import {
 import { Calendar, Loader2 } from 'lucide-react'
 import type { ChartEvent, ColorMode, StockHistory, StockQuote, SubIndicator, TimeRange } from '../types'
 import { formatLots, formatPrice, formatSigned, getTrendColors } from '../utils/format'
+import { InfoTooltip } from './InfoTooltip'
 
 interface StockChartProps {
   quote: StockQuote | null
@@ -96,7 +97,6 @@ export function StockChart({
   const [showMA20, setShowMA20] = useState(true)
   const [showMA60, setShowMA60] = useState(true)
   const [showBoll, setShowBoll] = useState(false)
-  const [showEvents, setShowEvents] = useState(true)
   const [subIndicator, setSubIndicator] = useState<SubIndicator>('vol')
 
   const [hoverInfo, setHoverInfo] = useState<{
@@ -259,7 +259,7 @@ export function StockChart({
         ...history.candles.map((c) => ({ ...c, time: c.time as Time })),
         ...whitespaceTail,
       ])
-      if (showEvents && history.events && history.events.length > 0) {
+      if (history.events && history.events.length > 0) {
         const markers: SeriesMarker<Time>[] = history.events
           .filter((ev) => ev.time && candleMap.has(ev.time))
           .map((ev) => {
@@ -365,6 +365,51 @@ export function StockChart({
         }),
         ...whitespaceTail,
       ])
+    } else if (subIndicator === 'kd' && history.kdK && history.kdK.length > 0) {
+      const kSeries = subChart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      })
+      const dSeries = subChart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      })
+      const kMap = new Map(history.kdK.map((p) => [String(p.time), p.value]))
+      const dMap = new Map((history.kdD ?? []).map((p) => [String(p.time), p.value]))
+      kSeries.setData([
+        ...history.candles.map((c) => {
+          const v = kMap.get(String(c.time))
+          return v !== undefined ? { time: c.time as Time, value: v } : { time: c.time as Time }
+        }),
+        ...whitespaceTail,
+      ])
+      dSeries.setData([
+        ...history.candles.map((c) => {
+          const v = dMap.get(String(c.time))
+          return v !== undefined ? { time: c.time as Time, value: v } : { time: c.time as Time }
+        }),
+        ...whitespaceTail,
+      ])
+      kSeries.createPriceLine({
+        price: 80,
+        color: 'rgba(246, 70, 93, 0.5)',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: '80',
+      })
+      kSeries.createPriceLine({
+        price: 20,
+        color: 'rgba(14, 203, 129, 0.5)',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: '20',
+      })
     } else if (subIndicator === 'rsi' && history.rsi14.length > 0) {
       const rsiSeries = subChart.addLineSeries({
         color: '#a78bfa',
@@ -597,7 +642,6 @@ export function StockChart({
     showMA20,
     showMA60,
     showBoll,
-    showEvents,
     subIndicator,
     colors.upHex,
     colors.downHex,
@@ -659,63 +703,118 @@ export function StockChart({
             </button>
           ) : (
             <>
-              <button
-                type="button"
-                onClick={() => setShowMA5((v) => !v)}
-                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-                  showMA5
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
-                    : 'border-[#232936] text-slate-500'
-                }`}
-              >
-                MA5
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMA20((v) => !v)}
-                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-                  showMA20
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                    : 'border-[#232936] text-slate-500'
-                }`}
-              >
-                MA20
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMA60((v) => !v)}
-                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-                  showMA60
-                    ? 'border-purple-500/50 bg-purple-500/15 text-purple-300'
-                    : 'border-[#232936] text-slate-500'
-                }`}
-              >
-                MA60
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowBoll((v) => !v)}
-                className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-                  showBoll
-                    ? 'border-slate-400/60 bg-slate-500/20 text-slate-200'
-                    : 'border-[#232936] text-slate-500'
-                }`}
-              >
-                BOLL
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowEvents((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
-                  showEvents
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                    : 'border-[#232936] text-slate-500'
-                }`}
-                title="於 K 線圖標示月營收公告(營)、除息(息)、法說會(法)"
-              >
-                <Calendar className="w-3 h-3" />
-                行事曆
-              </button>
+              {(() => {
+                const lastC = history?.candles?.[history.candles.length - 1]?.close
+                const m5 = history?.ma5?.[history.ma5.length - 1]?.value
+                const m20 = history?.ma20?.[history.ma20.length - 1]?.value
+                const m60 = history?.ma60?.[history.ma60.length - 1]?.value
+                const bbU = history?.bbUpper?.[history.bbUpper.length - 1]?.value
+                const bbL = history?.bbLower?.[history.bbLower.length - 1]?.value
+
+                const maVerdict = (label: string, val: number | undefined) => {
+                  if (lastC === undefined || val === undefined || val <= 0) return `點擊可顯示／隱藏 ${label} 均線。`
+                  const diff = ((lastC - val) / val) * 100
+                  return diff >= 0
+                    ? `現價在 ${label}（${formatPrice(val)}）上方 ${formatSigned(diff, '%', 1)}，${label} 目前為下方支撐。`
+                    : `現價在 ${label}（${formatPrice(val)}）下方 ${formatSigned(diff, '%', 1)}，${label} 目前為上方短壓。`
+                }
+
+                const bollVerdict =
+                  lastC === undefined || bbU === undefined || bbL === undefined || m20 === undefined || m20 <= 0
+                    ? '點擊可顯示／隱藏布林通道（20日均線 ± 2倍標準差）。'
+                    : (() => {
+                        const bw = ((bbU - bbL) / m20) * 100
+                        const posText =
+                          lastC >= bbU * 0.99
+                            ? '股價已觸及布林上軌，短線偏強但也偏過熱'
+                            : lastC <= bbL * 1.01
+                              ? '股價已觸及布林下軌，短線進入超賣邊緣'
+                              : '股價位於通道內部運行'
+                        const bwText = bw < 12 ? `；帶寬僅 ${bw.toFixed(1)}%（壓縮整理，留意即將出量變盤）` : `（帶寬 ${bw.toFixed(1)}%）`
+                        return `上軌 ${formatPrice(bbU)} / 下軌 ${formatPrice(bbL)}，${posText}${bwText}。`
+                      })()
+
+                return (
+                  <>
+                    <InfoTooltip
+                      guide={{
+                        title: '5 日均線（MA5 週線）',
+                        verdict: maVerdict('5日線', m5),
+                        meaning: '代表近 1 週短線平均成本，強勢股通常沿 5 日線上攻。',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowMA5((v) => !v)}
+                        className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                          showMA5
+                            ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                            : 'border-[#232936] text-slate-500'
+                        }`}
+                      >
+                        MA5
+                      </button>
+                    </InfoTooltip>
+                    <InfoTooltip
+                      guide={{
+                        title: '20 日均線（MA20 月線）',
+                        verdict: maVerdict('月線', m20),
+                        meaning: '代表近 1 個月中期成本，是判斷波段多空最重要的生命線。',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowMA20((v) => !v)}
+                        className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                          showMA20
+                            ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                            : 'border-[#232936] text-slate-500'
+                        }`}
+                      >
+                        MA20
+                      </button>
+                    </InfoTooltip>
+                    <InfoTooltip
+                      guide={{
+                        title: '60 日均線（MA60 季線）',
+                        verdict: maVerdict('季線', m60),
+                        meaning: '代表近 1 季法人與波段資金成本，站穩季線屬中期多頭架構。',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowMA60((v) => !v)}
+                        className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                          showMA60
+                            ? 'border-purple-500/50 bg-purple-500/15 text-purple-300'
+                            : 'border-[#232936] text-slate-500'
+                        }`}
+                      >
+                        MA60
+                      </button>
+                    </InfoTooltip>
+                    <InfoTooltip
+                      guide={{
+                        title: '布林通道（BOLL 20, 2）',
+                        verdict: bollVerdict,
+                        meaning: '以月線為中軌、上下 2 倍標準差為壓力／支撐帶；帶寬壓縮 (<12%) 常為大行情前兆。',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowBoll((v) => !v)}
+                        className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                          showBoll
+                            ? 'border-slate-400/60 bg-slate-500/20 text-slate-200'
+                            : 'border-[#232936] text-slate-500'
+                        }`}
+                      >
+                        BOLL
+                      </button>
+                    </InfoTooltip>
+                  </>
+                )
+              })()}
             </>
           )}
         </div>
@@ -758,7 +857,7 @@ export function StockChart({
               <span className="shrink-0">高 {formatPrice(hoverInfo.high)}</span>
               <span className="shrink-0">低 {formatPrice(hoverInfo.low)}</span>
               <span className="text-slate-100 font-semibold shrink-0">收 {formatPrice(hoverInfo.close)}</span>
-              {showEvents && hoverInfo.events && hoverInfo.events.length > 0 && (
+              {hoverInfo.events && hoverInfo.events.length > 0 && (
                 <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium whitespace-nowrap">
                   {hoverInfo.events.map((ev, i) => (
                     <span
@@ -787,13 +886,240 @@ export function StockChart({
           </span>
         ) : (
           <span className="text-slate-500">
-            滑動檢視每日開高低收{showEvents ? ' · 營=月營收 / 息=除息 / 法=法說' : ''} · Ctrl+滾輪縮放
+            滑動檢視每日開高低收 · 營=月營收 / 息=除息 / 法=法說 · Ctrl+滾輪縮放
           </span>
         )}
       </div>
 
+      {/* AI One-Line Comprehensive Stock Diagnosis */}
+      {!isIntraday && history && history.candles.length >= 20 && (() => {
+        const lastC = history.candles[history.candles.length - 1].close
+        const m5 = history.ma5[history.ma5.length - 1]?.value
+        const m20 = history.ma20[history.ma20.length - 1]?.value
+        const m60 = history.ma60[history.ma60.length - 1]?.value
+        const kl = history.keyLevels
+        const histLast = history.macdHist[history.macdHist.length - 1]?.value
+
+        let stanceLabel = '區間整理'
+        let stanceClass = 'bg-slate-700/60 text-slate-200 border-slate-600'
+        const parts: string[] = []
+
+        if (m5 !== undefined && m20 !== undefined && m60 !== undefined) {
+          if (lastC > m5 && m5 > m20 && m20 > m60) {
+            stanceLabel = '多頭排列'
+            stanceClass = 'bg-[#f6465d]/15 text-[#f6465d] border-[#f6465d]/35'
+            parts.push('均線呈多頭排列（站穩 5/20/60 日線）')
+          } else if (lastC < m5 && m5 < m20 && m20 < m60) {
+            stanceLabel = '空頭承壓'
+            stanceClass = 'bg-[#0ecb81]/15 text-[#0ecb81] border-[#0ecb81]/35'
+            parts.push('均線呈空頭排列（跌破 5/20/60 日線）')
+          } else if (lastC >= m5 && lastC < m20) {
+            stanceLabel = '弱勢反彈'
+            stanceClass = 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+            parts.push(`短線站回 5 日線，但仍壓在月線(${formatPrice(m20)})下方`)
+          } else if (lastC >= m20 && lastC < m60) {
+            stanceLabel = '築底轉強'
+            stanceClass = 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+            parts.push(`已站上月線(${formatPrice(m20)})，上方待挑戰季線(${formatPrice(m60)})`)
+          } else if (lastC >= m60) {
+            stanceLabel = '多方整理'
+            stanceClass = 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+            parts.push(`守穩季線(${formatPrice(m60)})之上，短線於月線附近震盪`)
+          } else {
+            parts.push(`位於月線(${formatPrice(m20)})與季線(${formatPrice(m60)})下方整理`)
+          }
+        }
+
+        if (kl?.volRatio !== null && kl?.volRatio !== undefined) {
+          if (kl.volRatio >= 1.8) parts.push(`今日爆量(${kl.volRatio.toFixed(2)}x)`)
+          else if (kl.volRatio < 0.8) parts.push(`今日量縮(${kl.volRatio.toFixed(2)}x)`)
+        }
+
+        if (kl?.kVal !== null && kl?.kVal !== undefined) {
+          if (kl.kVal > 80) parts.push(`KD(${kl.kVal.toFixed(0)})偏熱勿追高`)
+          else if (kl.kVal < 25) parts.push(`KD(${kl.kVal.toFixed(0)})落入超賣區留意止跌`)
+        }
+
+        if (histLast !== undefined && histLast > 0) {
+          parts.push('MACD 紅柱多方')
+        } else if (histLast !== undefined && histLast < 0) {
+          parts.push('MACD 綠柱偏弱')
+        }
+
+        const sigs = history.quantMeta?.signals ?? []
+        if (sigs.length > 0) {
+          parts.push(`觸發「${sigs.map((s) => s.label).join('、')}」`)
+        }
+
+        return (
+          <div className="rounded-md bg-sky-500/8 border border-sky-500/25 px-2.5 py-1.5 flex items-center gap-2 text-[11px] leading-snug">
+            <span className="text-sky-300 font-semibold shrink-0">✦ AI 綜合判讀</span>
+            <span className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold shrink-0 ${stanceClass}`}>
+              {stanceLabel}
+            </span>
+            <span className="text-slate-200">{parts.join('，')}。</span>
+          </div>
+        )
+      })()}
+
+      {/* Key Levels & Position Strip */}
+      {!isIntraday && history?.keyLevels && (() => {
+        const kl = history.keyLevels
+        const biasVerdict =
+          kl.bias20Pct === null
+            ? '尚無足夠月線資料可供判讀。'
+            : kl.bias20Pct >= 10
+              ? `正乖離達 ${formatSigned(kl.bias20Pct, '%', 1)}，短線明顯過熱、遠離月線（${kl.ma20 !== null ? formatPrice(kl.ma20) : '--'}），切忌追高，留意獲利了結拉回。`
+              : kl.bias20Pct >= 5
+                ? `股價強勢站穩月線上方（${formatSigned(kl.bias20Pct, '%', 1)}），多頭動能佳；追價宜控制部位或等回測短均線。`
+                : kl.bias20Pct <= -6
+                  ? `負乖離達 ${formatSigned(kl.bias20Pct, '%', 1)}，短線已進入超跌區，可留意量縮止跌、融資急減或法人低接反彈訊號。`
+                  : `股價貼近月線（${formatSigned(kl.bias20Pct, '%', 1)}）附近整理，成本均衡，靜待出量表態方向。`
+
+        const posVerdict =
+          kl.pos20Pct >= 85
+            ? `位於近 1 個月高檔區（${kl.pos20Pct.toFixed(0)}%，逼近 ${formatPrice(kl.high20)} 壓力）；帶量突破有機會走波段，量縮則易遇壓拉回。`
+            : kl.pos20Pct <= 25
+              ? `位於近 1 個月低檔支撐區（${kl.pos20Pct.toFixed(0)}%，接近 ${formatPrice(kl.low20)} 低點），下檔風險相對收斂，可觀察是否止跌承接。`
+              : `位於近 1 個月區間中段（${kl.pos20Pct.toFixed(0)}%），上方壓力 ${formatPrice(kl.high20)}、下方支撐 ${formatPrice(kl.low20)}，屬區間震盪格局。`
+
+        const volVerdict =
+          kl.volRatio === null
+            ? '尚無足夠均量資料可供判讀。'
+            : kl.volRatio >= 2.0
+              ? `今日明顯爆量（${kl.volRatio.toFixed(2)}x），資金大幅換手、為關鍵表態日；低檔爆量偏承接，高檔連漲爆量須提防出貨。`
+              : kl.volRatio >= 1.3
+                ? `成交量溫和放大（${kl.volRatio.toFixed(2)}x），市場關注度提升，搭配收紅屬於健康攻擊量。`
+                : kl.volRatio < 0.8
+                  ? `今日量縮觀望（${kl.volRatio.toFixed(2)}x），買賣雙方皆偏保守，待重新出量方向才會明朗。`
+                  : `成交量平穩（${kl.volRatio.toFixed(2)}x），與近一週均量相當，暫無異常資金異動。`
+
+        const kdVerdict =
+          kl.kVal === null || kl.dVal === null
+            ? '尚無足夠 KD 資料可供判讀。'
+            : kl.kVal > 80
+              ? `進入高檔超買區（K${kl.kVal.toFixed(0)} / D${kl.dVal.toFixed(0)}），短線偏熱；若同時出現 OBV 跌破 10 日線（量價背離），5 日拉回機率達 59.2%。`
+              : kl.kVal < 25
+                ? `進入低檔超賣區（K${kl.kVal.toFixed(0)} / D${kl.dVal.toFixed(0)}），短線賣壓已重；若搭配「融資急減」或「法人買超」，5 日反彈勝率高達 66%～73%。`
+                : kl.kVal > kl.dVal
+                  ? `KD 維持多方開口（K${kl.kVal.toFixed(0)} > D${kl.dVal.toFixed(0)}），短線動能偏多且尚未過熱。`
+                  : `KD 呈現弱勢開口（K${kl.kVal.toFixed(0)} ≤ D${kl.dVal.toFixed(0)}），短線動能偏弱，宜等 K 值重新上穿 D 值轉強。`
+
+        return (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-[#0b0e11] border border-[#1e2433] rounded-md px-2.5 py-1.5 tabular-nums">
+          <InfoTooltip
+            as="div"
+            guide={{
+              title: '月線乖離率（BIAS 20）',
+              verdict: biasVerdict,
+              formula: '（最新收盤價 − MA20）÷ MA20 × 100%。',
+              meaning: `目前 MA20 約 ${kl.ma20 !== null ? formatPrice(kl.ma20) : '--'}。正乖離 ≥ +8% 偏熱；負乖離 ≤ -6% 偏超跌。`,
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 cursor-help">
+              <span className="text-slate-500 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                月線乖離
+              </span>
+              <span
+                className={`font-semibold ${
+                  (kl.bias20Pct ?? 0) >= 8
+                    ? colors.upText
+                    : (kl.bias20Pct ?? 0) <= -6
+                      ? colors.downText
+                      : 'text-slate-200'
+                }`}
+              >
+                {kl.bias20Pct !== null ? formatSigned(kl.bias20Pct, '%', 1) : '--'}
+              </span>
+            </div>
+          </InfoTooltip>
+
+          <InfoTooltip
+            as="div"
+            guide={{
+              title: '近 20 日高低區間位階',
+              verdict: posVerdict,
+              formula: `（現價 − 20日低點 ${formatPrice(kl.low20)}）÷（20日高點 ${formatPrice(kl.high20)} − 低點）× 100%。`,
+              meaning: '0% 貼近近 1 個月最低點（支撐區）；100% 創近 1 個月新高（壓力/突破區）。',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1.5 cursor-help">
+              <span className="text-slate-500 shrink-0 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                20日位階
+              </span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="w-12 h-1.5 rounded-full bg-slate-800 overflow-hidden shrink-0">
+                  <div
+                    className="h-full bg-sky-400"
+                    style={{ width: `${Math.min(100, Math.max(0, kl.pos20Pct))}%` }}
+                  />
+                </div>
+                <span className="font-semibold text-slate-200">{kl.pos20Pct.toFixed(0)}%</span>
+              </div>
+            </div>
+          </InfoTooltip>
+
+          <InfoTooltip
+            as="div"
+            guide={{
+              title: '日成交量比（Volume Ratio）',
+              verdict: volVerdict,
+              formula: '最新交易日成交量 ÷ 前 5 個交易日平均成交量。',
+              meaning: '≥ 1.8x 代表當日明顯爆量換手（亮琥珀色）；< 0.8x 代表量縮觀望。',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 cursor-help">
+              <span className="text-slate-500 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                日量比
+              </span>
+              <span
+                className={`font-semibold ${
+                  (kl.volRatio ?? 0) >= 1.8 ? 'text-amber-300' : 'text-slate-200'
+                }`}
+              >
+                {kl.volRatio !== null ? `${kl.volRatio.toFixed(2)}x` : '--'}
+              </span>
+            </div>
+          </InfoTooltip>
+
+          <InfoTooltip
+            as="div"
+            guide={{
+              title: '隨機指標 KD (9, 3, 3)',
+              verdict: kdVerdict,
+              formula: '以近 9 日高低點計算 RSV，再分別平滑得出快線 K 與慢線 D。',
+              meaning: 'K < 25 為超賣區；K > 80 為超買區。可切換下方副圖「KD (9,3,3)」查看完整走勢。',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 cursor-help">
+              <span className="text-slate-500 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                KD(9,3)
+              </span>
+              <span className="font-semibold">
+                <span
+                  className={
+                    (kl.kVal ?? 50) > 80
+                      ? colors.upText
+                      : (kl.kVal ?? 50) < 25
+                        ? colors.downText
+                        : 'text-amber-300'
+                  }
+                >
+                  K{kl.kVal !== null ? kl.kVal.toFixed(0) : '--'}
+                </span>
+                <span className="text-slate-600 mx-0.5">/</span>
+                <span className="text-sky-300">
+                  D{kl.dVal !== null ? kl.dVal.toFixed(0) : '--'}
+                </span>
+              </span>
+            </div>
+          </InfoTooltip>
+        </div>
+        )
+      })()}
+
       {/* Upcoming Calendar Events Strip */}
-      {!isIntraday && showEvents && history?.upcomingEvents && history.upcomingEvents.length > 0 && (
+      {!isIntraday && history?.upcomingEvents && history.upcomingEvents.length > 0 && (
         <div className="flex items-center gap-2 flex-wrap text-[11px] bg-[#0b0e11] border border-[#1e2433] rounded px-2.5 py-1">
           <span className="text-slate-400 font-medium inline-flex items-center gap-1">
             <Calendar className="w-3 h-3 text-amber-400" />
@@ -837,26 +1163,133 @@ export function StockChart({
         {/* Sub-indicator Switcher Header */}
         <div className="px-2.5 py-1 border-t border-[#1e2433] bg-[#111622] flex items-center justify-between">
           <div className="flex items-center gap-1">
-            {(
-              [
-                { key: 'vol', label: '成交量 VOL' },
-                { key: 'rsi', label: 'RSI (14)' },
-                { key: 'macd', label: 'MACD (12,26,9)' },
+            {(() => {
+              // Build live AI verdicts for all 4 sub-indicators
+              const lastVol = history?.volumes?.[history.volumes.length - 1]
+              const vr = history?.keyLevels?.volRatio ?? null
+              const volVerdict = !lastVol
+                ? '尚無成交量資料可供判讀。'
+                : isIntraday
+                  ? `盤中最新 1 分鐘量 ${formatLots(lastVol.value)}，可搭配上方均價線觀察量價配合。`
+                  : vr !== null && vr >= 1.8
+                    ? lastVol.isUp
+                      ? `今日爆量收紅（${formatLots(lastVol.value)}，量比 ${vr.toFixed(2)}x），資金明顯湧入表態，多方動能強勁。`
+                      : `今日爆量收黑（${formatLots(lastVol.value)}，量比 ${vr.toFixed(2)}x），高檔須提防獲利了結或主力出貨換手。`
+                    : vr !== null && vr < 0.8
+                      ? `今日量縮整理（${formatLots(lastVol.value)}，量比 ${vr.toFixed(2)}x），市場觀望氣氛濃，待補量表態。`
+                      : `成交量溫和平穩（${formatLots(lastVol.value)}${vr !== null ? `，量比 ${vr.toFixed(2)}x` : ''}），籌碼表現正常。`
+
+              const kArr = history?.kdK ?? []
+              const dArr = history?.kdD ?? []
+              const kLast = kArr[kArr.length - 1]?.value
+              const dLast = dArr[dArr.length - 1]?.value
+              const kPrev = kArr[kArr.length - 2]?.value
+              const dPrev = dArr[dArr.length - 2]?.value
+              const kdVerdict =
+                kLast === undefined || dLast === undefined
+                  ? '尚無足夠 KD 資料可供判讀。'
+                  : kPrev !== undefined && dPrev !== undefined && kPrev <= dPrev && kLast > dLast
+                    ? `最新 K${kLast.toFixed(1)} 上穿 D${dLast.toFixed(1)}（剛黃金交叉），短線轉強訊號${kLast < 35 ? '，且位於低檔具反彈潛力' : ''}。`
+                    : kPrev !== undefined && dPrev !== undefined && kPrev >= dPrev && kLast < dLast
+                      ? `最新 K${kLast.toFixed(1)} 跌破 D${dLast.toFixed(1)}（剛死亡交叉），短線轉弱${kLast > 70 ? '，高檔死叉留意拉回風險' : ''}。`
+                      : kLast > 80
+                        ? `處於高檔超買區（K${kLast.toFixed(1)} / D${dLast.toFixed(1)}），短線偏熱；若量能背離易出現拉回。`
+                        : kLast < 25
+                          ? `處於低檔超賣區（K${kLast.toFixed(1)} / D${dLast.toFixed(1)}），短線賣壓已重，留意止跌反彈契機。`
+                          : kLast > dLast
+                            ? `維持多方開口（K${kLast.toFixed(1)} > D${dLast.toFixed(1)}），短線動能偏多且尚未過熱。`
+                            : `處於空方開口（K${kLast.toFixed(1)} < D${dLast.toFixed(1)}），短線偏弱整理，宜等 K 值重新站上 D 值。`
+
+              const rsiArr = history?.rsi14 ?? []
+              const rsiLast = rsiArr[rsiArr.length - 1]?.value
+              const rsiVerdict =
+                rsiLast === undefined
+                  ? '尚無足夠 RSI 資料可供判讀。'
+                  : rsiLast >= 70
+                    ? `RSI(14) 達 ${rsiLast.toFixed(1)}（>70 超買區），買盤力道偏過熱，短線追高風險增加。`
+                    : rsiLast <= 30
+                      ? `RSI(14) 降至 ${rsiLast.toFixed(1)}（<30 超賣區），短線賣壓宣洩過度，醞釀技術性反彈。`
+                      : rsiLast >= 50
+                        ? `RSI(14) 為 ${rsiLast.toFixed(1)}，站穩 50 多空分界線上方，中期買盤力道偏多。`
+                        : `RSI(14) 為 ${rsiLast.toFixed(1)}，位於 50 多空分界線下方，短期買盤偏弱整理。`
+
+              const difArr = history?.macdDif ?? []
+              const deaArr = history?.macdDea ?? []
+              const histArr = history?.macdHist ?? []
+              const difLast = difArr[difArr.length - 1]?.value
+              const deaLast = deaArr[deaArr.length - 1]?.value
+              const histLast = histArr[histArr.length - 1]?.value
+              const histPrev = histArr[histArr.length - 2]?.value
+              const macdVerdict =
+                difLast === undefined || deaLast === undefined || histLast === undefined
+                  ? '尚無足夠 MACD 資料可供判讀。'
+                  : histPrev !== undefined && histPrev <= 0 && histLast > 0
+                    ? `柱狀體剛由綠翻紅（DIF ${difLast.toFixed(2)} 上穿 DEA ${deaLast.toFixed(2)}），出現波段黃金交叉轉多訊號。`
+                    : histPrev !== undefined && histPrev >= 0 && histLast < 0
+                      ? `柱狀體剛由紅翻綠（DIF ${difLast.toFixed(2)} 跌破 DEA ${deaLast.toFixed(2)}），出現波段死亡交叉轉弱警訊。`
+                      : histLast > 0
+                        ? histPrev !== undefined && histLast >= histPrev
+                          ? `紅柱擴大中（DIF ${difLast.toFixed(2)} > DEA ${deaLast.toFixed(2)}），多頭波段動能持續增強。`
+                          : `雖維持紅柱多方區，但紅柱收斂中（DIF ${difLast.toFixed(2)}），上攻力道略為放緩。`
+                        : histPrev !== undefined && histLast > histPrev
+                          ? `綠柱收斂中（DIF ${difLast.toFixed(2)} < DEA ${deaLast.toFixed(2)}），空方跌勢趨緩，觀察能否翻紅轉強。`
+                          : `綠柱擴大中（DIF ${difLast.toFixed(2)} < DEA ${deaLast.toFixed(2)}），波段空方動能偏強，宜保守觀望。`
+
+              const subItems = [
+                {
+                  key: 'vol',
+                  label: '成交量 VOL',
+                  guide: {
+                    title: '成交量（張）',
+                    verdict: volVerdict,
+                    meaning: '紅柱代表收紅（收盤≥開盤）、綠柱代表收黑；觀察價漲量增、價跌量縮是否健康。',
+                  },
+                },
+                {
+                  key: 'kd',
+                  label: 'KD (9,3,3)',
+                  guide: {
+                    title: '隨機指標 KD (9, 3, 3)',
+                    verdict: kdVerdict,
+                    meaning: '琥珀線為 K 值、天藍線為 D 值；80 以上超買、20 以下超賣，搭配融資急減/OBV 背離判讀轉折。',
+                  },
+                },
+                {
+                  key: 'rsi',
+                  label: 'RSI (14)',
+                  guide: {
+                    title: '相對強弱指標 RSI (14)',
+                    verdict: rsiVerdict,
+                    meaning: '衡量近 14 日買賣力道強弱；70 以上偏過熱、30 以下偏超賣，50 為多空分界。',
+                  },
+                },
+                {
+                  key: 'macd',
+                  label: 'MACD (12,26,9)',
+                  guide: {
+                    title: '指數平滑異同移動平均線 MACD',
+                    verdict: macdVerdict,
+                    meaning: '琥珀線 DIF 上穿天藍線 DEA 且柱狀體翻紅代表多頭動能增強，反之轉弱。',
+                  },
+                },
               ] as const
-            ).map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setSubIndicator(item.key)}
-                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                  subIndicator === item.key
-                    ? 'bg-sky-500/20 text-sky-300'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
+
+              return subItems.map((item) => (
+                <InfoTooltip key={item.key} guide={item.guide}>
+                  <button
+                    type="button"
+                    onClick={() => setSubIndicator(item.key)}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                      subIndicator === item.key
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                </InfoTooltip>
+              ))
+            })()}
           </div>
           {subIndicator === 'macd' && (
             <div className="flex items-center gap-2 text-[10px] text-slate-400">
@@ -870,40 +1303,93 @@ export function StockChart({
       </div>
 
       {/* Compact 買賣五檔 (when TWSE MIS order book data is available) */}
-      {hasOrderBook && (
-        <div className="rounded-md border border-[#232936] bg-[#0f131c] p-2.5">
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[11px] font-semibold text-slate-300">最佳五檔委買 / 委賣</span>
-            <span className="text-[10px] text-slate-500">單位：張</span>
+      {hasOrderBook && (() => {
+        const bids = quote?.bids ?? []
+        const asks = quote?.asks ?? []
+        const bidSum = bids.reduce((s, b) => s + b.volume, 0)
+        const askSum = asks.reduce((s, a) => s + a.volume, 0)
+        const totalDepth = Math.max(1, bidSum + askSum)
+        const bidPct = Math.round((bidSum / totalDepth) * 100)
+        const askPct = 100 - bidPct
+        const maxBid = bids.reduce<(typeof bids)[0] | null>((m, b) => (!m || b.volume > m.volume ? b : m), null)
+        const maxAsk = asks.reduce<(typeof asks)[0] | null>((m, a) => (!m || a.volume > m.volume ? a : m), null)
+
+        const obVerdict =
+          bidPct >= 60
+            ? `五檔買盤掛單占 ${bidPct}%（${formatLots(bidSum)} vs 賣盤 ${formatLots(askSum)}），下檔承接意願強${maxBid ? `，最大支撐掛單在 ${formatPrice(maxBid.price)}（${formatLots(maxBid.volume)}）` : ''}。`
+            : askPct >= 60
+              ? `五檔賣壓掛單占 ${askPct}%（${formatLots(askSum)} vs 買盤 ${formatLots(bidSum)}），上方壓盤較重${maxAsk ? `，最大壓力掛單在 ${formatPrice(maxAsk.price)}（${formatLots(maxAsk.volume)}）` : ''}。`
+              : `五檔買賣掛單力道均衡（買 ${bidPct}% / 賣 ${askPct}%）${maxBid && maxAsk ? `，支撐看 ${formatPrice(maxBid.price)}（${formatLots(maxBid.volume)}）、壓力看 ${formatPrice(maxAsk.price)}（${formatLots(maxAsk.volume)}）` : ''}。`
+
+        return (
+        <div className="rounded-md border border-[#232936] bg-[#0f131c] p-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <InfoTooltip
+              guide={{
+                title: '最佳五檔委買 / 委賣盤口分析',
+                verdict: obVerdict,
+                meaning: '統計內外盤前五檔掛單張數比，並自動抓出掛單量最大的短線支撐價與壓力價。',
+                usage: '盤中須留意大戶也可能掛假單（抽單），搭配實際成交量與內外盤比判讀更準確。',
+              }}
+            >
+              <span className="text-[11px] font-semibold text-slate-300 cursor-help underline decoration-dotted decoration-slate-600 underline-offset-2">
+                最佳五檔委買 / 委賣
+              </span>
+            </InfoTooltip>
+            <div className="flex items-center gap-2 text-[10px] tabular-nums">
+              <span className={colors.upText}>買 {bidPct}% ({formatLots(bidSum)})</span>
+              <span className="text-slate-600">/</span>
+              <span className={colors.downText}>賣 {askPct}% ({formatLots(askSum)})</span>
+            </div>
           </div>
+
+          {/* Orderbook Bid/Ask Power Bar */}
+          <div className="h-1.5 w-full rounded-full overflow-hidden bg-slate-800 flex">
+            <div className="bg-[#f6465d] transition-all" style={{ width: `${bidPct}%` }} />
+            <div className="bg-[#0ecb81] transition-all ml-auto" style={{ width: `${askPct}%` }} />
+          </div>
+
           <div className="grid grid-cols-2 gap-3 text-[11px] tabular-nums">
             <div className="space-y-1">
               <div className="flex justify-between text-[10px] text-slate-500 pb-0.5 border-b border-[#1e2433]">
                 <span>委買量</span>
                 <span>委買價</span>
               </div>
-              {(quote?.bids ?? []).map((b, i) => (
-                <div key={i} className="flex justify-between">
-                  <span className="text-slate-300">{formatLots(b.volume)}</span>
-                  <span className={`font-semibold ${colors.upText}`}>{formatPrice(b.price)}</span>
-                </div>
-              ))}
+              {bids.map((b, i) => {
+                const isMax = maxBid && b.price === maxBid.price && b.volume === maxBid.volume
+                return (
+                  <div key={i} className="flex justify-between items-center">
+                    <span className={isMax ? 'text-amber-300 font-semibold' : 'text-slate-300'}>
+                      {formatLots(b.volume)}
+                      {isMax && <span className="ml-1 text-[9px] text-amber-400/90">撐</span>}
+                    </span>
+                    <span className={`font-semibold ${colors.upText}`}>{formatPrice(b.price)}</span>
+                  </div>
+                )
+              })}
             </div>
             <div className="space-y-1">
               <div className="flex justify-between text-[10px] text-slate-500 pb-0.5 border-b border-[#1e2433]">
                 <span>委賣價</span>
                 <span>委賣量</span>
               </div>
-              {(quote?.asks ?? []).map((a, i) => (
-                <div key={i} className="flex justify-between">
-                  <span className={`font-semibold ${colors.downText}`}>{formatPrice(a.price)}</span>
-                  <span className="text-slate-300">{formatLots(a.volume)}</span>
-                </div>
-              ))}
+              {asks.map((a, i) => {
+                const isMax = maxAsk && a.price === maxAsk.price && a.volume === maxAsk.volume
+                return (
+                  <div key={i} className="flex justify-between items-center">
+                    <span className={`font-semibold ${colors.downText}`}>{formatPrice(a.price)}</span>
+                    <span className={isMax ? 'text-amber-300 font-semibold' : 'text-slate-300'}>
+                      {isMax && <span className="mr-1 text-[9px] text-amber-400/90">壓</span>}
+                      {formatLots(a.volume)}
+                    </span>
+                  </div>
+                )
+              })}
             </div>
           </div>
         </div>
-      )}
+        )
+      })()}
     </div>
   )
 }

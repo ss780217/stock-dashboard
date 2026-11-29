@@ -11,41 +11,79 @@ interface MarketIndicesProps {
 }
 
 function getIndexGuide(idx: StockQuote): TooltipGuide {
+  const pct = idx.changePercent ?? 0
   if (idx.symbol === '^TWII') {
+    const verdict =
+      pct >= 1.2
+        ? `大盤強漲 ${formatSigned(pct, '%')}，權值股領攻、多方氣勢強；可搭配右側「即時漲跌家數」確認是否全市場齊漲。`
+        : pct <= -1.2
+          ? `大盤明顯拉回 ${formatSigned(pct, '%')}，系統性賣壓偏重，操作宜保守、嚴控追價。`
+          : `大盤小幅震盪（${formatSigned(pct, '%')}），指數平穩，個股與族群輪動表現為主。`
     return {
       title: '台灣加權股價指數（TAIEX）',
+      verdict,
       meaning: '代表上市全市場市值加權走勢，權值股（特別是台積電）影響力極大。',
-      usage: '點擊可切換下方圖表查看大盤走勢；建議同時對照右側「即時漲跌家數」，避免誤判「拉積盤」。',
+      usage: '點擊可切換下方圖表查看大盤走勢。',
     }
   }
   if (idx.symbol === '^TWOII') {
+    const verdict =
+      pct >= 1.0
+        ? `櫃買強漲 ${formatSigned(pct, '%')}，內資與中小型題材股買氣熱絡，適合偏多操作強勢族群。`
+        : pct <= -1.0
+          ? `櫃買走弱 ${formatSigned(pct, '%')}，中小型股賣壓較重、內資偏向退場觀望，慎防追高套牢。`
+          : `櫃買區間震盪（${formatSigned(pct, '%')}），中小型股呈個別表現。`
     return {
       title: '櫃買指數（OTC）',
+      verdict,
       meaning: '反映上櫃中小型股與內資主力的風險偏好，常領先大盤轉強或轉弱。',
-      usage: '當加權指數持平但櫃買指數強漲時，通常代表內資作帳與中小型題材股行情熱絡；點擊可看走勢圖。',
+      usage: '點擊可切換下方圖表查看櫃買走勢。',
     }
   }
   if (idx.metricType === 'turnover') {
+    const ep = idx.estChangePercent ?? idx.changePercent ?? 0
+    const verdict =
+      ep >= 15
+        ? `預估量較 5MA 明顯放大（${formatSigned(ep, '%', 1)}），市場資金積極進場；若指數收紅屬健康攻擊量，若收黑則留意高檔爆量換手。`
+        : ep <= -15
+          ? `預估量較 5MA 明顯萎縮（${formatSigned(ep, '%', 1)}），市場量縮觀望，盤中上攻續航力容易受限。`
+          : `預估量與 5MA 均量接近（${formatSigned(ep, '%', 1)}），量能溫和正常，無異常失控或窒息。`
     return {
       title: '上市大盤成交值（現在 / 全天預估）',
-      formula: '預估成交值 = 目前累積成交值 ÷ 盤中 U 型量能進度權重；並對比過去 5 個交易日平均成交值（5MA）。',
-      meaning: '「較 5MA +」代表量能放大、資金積極進場；「較 5MA -」代表量縮觀望。',
-      usage: '開高若預估量明顯大於 5MA 較易延續攻勢；開高量縮則提防盤中拉回。收盤後現/估會一致。',
+      verdict,
+      formula: '預估成交值 = 目前累積成交值 ÷ 盤中 U 型量能進度權重，並對比近 5 日均量（5MA）。',
+      meaning: '「較 5MA +」代表量能放大、「較 5MA -」代表量縮觀望。',
     }
   }
   if (idx.metricType === 'fx') {
+    const chg = idx.change ?? 0
+    const verdict =
+      chg < -0.02
+        ? `台幣明顯升值（${formatSigned(pct, '%', 2)}），外資熱錢偏向匯入，對台股與電子權值股有利。`
+        : chg > 0.02
+          ? `台幣走貶（${formatSigned(pct, '%', 2)}），資金偏向外流觀望，權值股較易承壓。`
+          : `匯率波動平緩（${formatSigned(pct, '%', 2)}），外資匯出入暫無明顯方向性衝擊。`
     return {
       title: 'USD/TWD 美元兌新台幣匯率',
-      meaning: '外資熱錢動向最直接的溫度計。數字「下跌」代表台幣升值（外資匯入偏多）；數字「上升」代表台幣貶值（外資提款偏空）。',
-      usage: '當台幣連續升值時，電子權值股與大盤通常較具支撐；急貶時則需留意權值股賣壓。',
+      verdict,
+      meaning: '數字「下跌」代表台幣升值（偏多）；數字「上升」代表台幣貶值（偏空）。',
     }
   }
   if (idx.metricType === 'breadth') {
+    const up = idx.upCount ?? 0
+    const down = idx.downCount ?? 0
+    const upPct = idx.price ?? 50
+    const verdict =
+      upPct >= 65
+        ? `主流股 ${upPct.toFixed(0)}% 上漲（▲${up} / ▼${down}），市場呈現健康普漲格局，多方氛圍濃厚。`
+        : upPct <= 35
+          ? `主流股僅 ${upPct.toFixed(0)}% 上漲（▲${up} / ▼${down}），多數個股走弱；若大盤仍撐紅須嚴防「拉積盤」假象，切忌追高。`
+          : `主流股漲跌互見（▲${up} / ▼${down}，漲比 ${upPct.toFixed(0)}%），盤勢偏分歧輪動，重選股不重指數。`
     return {
       title: '即時漲跌家數（主流市場廣度）',
-      formula: '統計上市前 120 大成交值主流股的即時上漲（▲）、平盤、下跌（▼）家數與上漲比例。',
-      meaning: '一眼辨識市場真實氣氛：大盤漲且紅條過半為健康齊漲；大盤漲但綠條過半則是「拉積盤」假象。',
-      usage: '盤中若下跌家數遠大於上漲家數，切忌追高強勢個股。',
+      verdict,
+      formula: '統計上市前 120 大成交值主流股的即時上漲（▲）、平盤、下跌（▼）家數。',
+      meaning: '一眼辨識全市場真實氣氛，防範單靠權值股撐盤的假多頭。',
     }
   }
   return {

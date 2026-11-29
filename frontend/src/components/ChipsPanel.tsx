@@ -1,6 +1,7 @@
 import { Loader2, Users, Landmark, Scale } from 'lucide-react'
 import type { ColorMode, StockChips } from '../types'
 import { formatSignedInt, getTrendColors } from '../utils/format'
+import { InfoTooltip } from './InfoTooltip'
 
 interface ChipsPanelProps {
   chips: StockChips | null
@@ -50,11 +51,61 @@ export function ChipsPanel({ chips, loading, error, colorMode }: ChipsPanelProps
   const latestMargin = margin[margin.length - 1]
   const whale = chips.whale
 
+  // AI Diagnosis for Institutional, Margin/Short, and TDCC Whale
+  const instVerdict = (() => {
+    if (inst.length === 0) return null
+    const f = sum5.foreign
+    const t = sum5.trust
+    const tot = sum5.total
+    if (f > 0 && t > 0) {
+      return `外資與投信近 5 日同步買超（土洋合買，合計 ${formatSignedInt(tot)} 張），籌碼共識度高、有利波段推升。`
+    }
+    if (f < 0 && t < 0) {
+      return `外資與投信近 5 日同步賣超（合計 ${formatSignedInt(tot)} 張），雙主力站在賣方，短線反彈易遇調節壓力。`
+    }
+    if (f < 0 && t > 0) {
+      return `呈現「外資賣、投信買」土洋對作（投信 5 日 ${formatSignedInt(t)} 張），內資低接撐盤，留意投信是否持續認養。`
+    }
+    if (f > 0 && t < 0) {
+      return `呈現「外資買、投信賣」土洋對作（外資 5 日 ${formatSignedInt(f)} 張），外資回補力道將主導短線方向。`
+    }
+    return `三大法人近 5 日合計 ${formatSignedInt(tot)} 張，籌碼動向偏中性觀望。`
+  })()
+
+  const marginVerdict = (() => {
+    if (!latestMargin) return null
+    const recent3 = margin.slice(-3)
+    const down3 = recent3.length === 3 && recent3.every((r) => r.marginChange < 0)
+    const up3 = recent3.length === 3 && recent3.every((r) => r.marginChange > 0)
+    const parts: string[] = []
+    if (down3) parts.push('融資已連 3 日減少，散戶浮額持續洗淨、籌碼趨於乾淨')
+    else if (up3) parts.push('融資連 3 日增加，散戶槓桿積極進場，須留意籌碼轉趨凌亂')
+    else if (latestMargin.marginChange < -200) parts.push(`最新一日融資明顯減少 ${formatSignedInt(latestMargin.marginChange)} 張，浮額獲得清洗`)
+    else if (latestMargin.marginChange > 200) parts.push(`最新一日融資增加 ${formatSignedInt(latestMargin.marginChange)} 張，短線散戶追價意願升溫`)
+    else parts.push('融資餘額變化溫和，無明顯斷頭或暴衝現象')
+
+    if (latestMargin.shortRatio >= 20) {
+      parts.push(`券資比達 ${latestMargin.shortRatio.toFixed(1)}%（偏高，留意軋空或空單回補波動）`)
+    }
+    return `${parts.join('；')}。`
+  })()
+
+  const whaleVerdict = (() => {
+    if (!whale) return null
+    if (whale.over400Pct >= 70) {
+      return `≥400 張大戶持股高達 ${whale.over400Pct.toFixed(1)}%（超大戶 ${whale.over1000Pct.toFixed(1)}%），籌碼高度集中在大股東與法人手中，流通浮額少。`
+    }
+    if (whale.over400Pct >= 50) {
+      return `≥400 張大戶持股 ${whale.over400Pct.toFixed(1)}%，籌碼集中度屬中上水準，結構相對穩健。`
+    }
+    return `≥400 張大戶持股僅 ${whale.over400Pct.toFixed(1)}%，籌碼偏分散、散戶持股比重高，拉抬需較大成交量能。`
+  })()
+
   return (
     <div className="space-y-4">
       {/* 1. 三大法人買賣超 */}
       <section className="rounded-lg border border-[#232936] bg-[#0f131c] p-3">
-        <div className="flex items-center justify-between mb-2.5">
+        <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
             <Landmark className="w-3.5 h-3.5 text-sky-400" />
             三大法人買賣超（近 5 日累計 / 每日明細）
@@ -62,21 +113,97 @@ export function ChipsPanel({ chips, loading, error, colorMode }: ChipsPanelProps
           <span className="text-[10px] text-slate-500">單位：張</span>
         </div>
 
+        {instVerdict && (
+          <div className="mb-2.5 rounded-md bg-sky-500/8 border border-sky-500/25 px-2.5 py-1.5 text-[11px] text-slate-200 leading-snug">
+            <span className="text-sky-300 font-semibold mr-1">✦ AI 判讀：</span>
+            {instVerdict}
+          </div>
+        )}
+
         {/* 5-Day Summary KPIs */}
         <div className="grid grid-cols-4 gap-2 mb-3 text-center">
-          {[
-            { label: '外資 5日', val: sum5.foreign },
-            { label: '投信 5日', val: sum5.trust },
-            { label: '自營 5日', val: sum5.dealer },
-            { label: '合計 5日', val: sum5.total },
-          ].map((k) => (
-            <div key={k.label} className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-              <div className="text-[10px] text-slate-400">{k.label}</div>
-              <div className={`text-xs font-bold tabular-nums mt-0.5 ${valClass(k.val)}`}>
-                {formatSignedInt(k.val)}
-              </div>
-            </div>
-          ))}
+          {(() => {
+            const calcStreak = (field: 'foreign' | 'trust' | 'dealer' | 'total') => {
+              let buy = 0
+              let sell = 0
+              for (let i = inst.length - 1; i >= 0; i--) {
+                const v = inst[i][field]
+                if (v > 0 && sell === 0) buy++
+                else if (v < 0 && buy === 0) sell++
+                else break
+              }
+              return buy > 0 ? `連買 ${buy} 日` : sell > 0 ? `連賣 ${sell} 日` : '昨日平盤'
+            }
+
+            const kpis = [
+              {
+                label: '外資 5日',
+                val: sum5.foreign,
+                guide: {
+                  title: '外資近 5 日買賣超',
+                  verdict:
+                    sum5.foreign > 0
+                      ? `近 5 日累計買超 ${formatSignedInt(sum5.foreign)} 張（${calcStreak('foreign')}），國際資金偏向回補，對權值與波段支撐有利。`
+                      : sum5.foreign < 0
+                        ? `近 5 日累計賣超 ${formatSignedInt(sum5.foreign)} 張（${calcStreak('foreign')}），外資持續調節提款，短線上方賣壓偏重。`
+                        : '近 5 日外資進出持平，暫無明顯方向性動作。',
+                  meaning: '外資主導台股大型權值股與波段趨勢，連買或連賣常具延續性。',
+                },
+              },
+              {
+                label: '投信 5日',
+                val: sum5.trust,
+                guide: {
+                  title: '投信近 5 日買賣超',
+                  verdict:
+                    sum5.trust > 0
+                      ? `近 5 日累計買超 ${formatSignedInt(sum5.trust)} 張（${calcStreak('trust')}），本土法人逢低認養／作帳積極，具籌碼鎖碼效果。`
+                      : sum5.trust < 0
+                        ? `近 5 日累計賣超 ${formatSignedInt(sum5.trust)} 張（${calcStreak('trust')}），內資投信偏向結帳獲利了結，留意季底或短線調節。`
+                        : '近 5 日投信無明顯進出動作。',
+                  meaning: '投信重視基本面與中小型成長股，連續買超常是波段起漲的重要訊號。',
+                },
+              },
+              {
+                label: '自營 5日',
+                val: sum5.dealer,
+                guide: {
+                  title: '自營商近 5 日買賣超',
+                  verdict:
+                    sum5.dealer > 0
+                      ? `近 5 日累計買超 ${formatSignedInt(sum5.dealer)} 張（${calcStreak('dealer')}），短線交易與權證避險買盤偏向做多。`
+                      : sum5.dealer < 0
+                        ? `近 5 日累計賣超 ${formatSignedInt(sum5.dealer)} 張（${calcStreak('dealer')}），自營商短線獲利調節或避險賣出。`
+                        : '近 5 日自營商進出平緩。',
+                  meaning: '自營商操作週期極短（含權證避險），適合輔助判斷短線氣氛，不宜單獨作為波段依據。',
+                },
+              },
+              {
+                label: '合計 5日',
+                val: sum5.total,
+                guide: {
+                  title: '三大法人近 5 日合計',
+                  verdict:
+                    instVerdict ||
+                    `近 5 日三大法人合計 ${formatSignedInt(sum5.total)} 張（${calcStreak('total')}）。`,
+                  meaning: '外資＋投信＋自營商總和，反映整體機構法人真金白銀的多空態度。',
+                },
+              },
+            ]
+
+            return kpis.map((k) => (
+              <InfoTooltip key={k.label} guide={k.guide} as="div">
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    {k.label}
+                  </div>
+                  <div className={`text-xs font-bold tabular-nums mt-0.5 ${valClass(k.val)}`}>
+                    {formatSignedInt(k.val)}
+                  </div>
+                </div>
+              </InfoTooltip>
+            ))
+          })()}
         </div>
 
         {/* Mini Bar Chart for 20-day Institutional Total */}
@@ -147,32 +274,89 @@ export function ChipsPanel({ chips, loading, error, colorMode }: ChipsPanelProps
 
         {latestMargin ? (
           <>
+            {marginVerdict && (
+              <div className="mb-2.5 rounded-md bg-sky-500/8 border border-sky-500/25 px-2.5 py-1.5 text-[11px] text-slate-200 leading-snug">
+                <span className="text-sky-300 font-semibold mr-1">✦ AI 判讀：</span>
+                {marginVerdict}
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2 mb-3 text-center">
-              <div className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-                <div className="text-[10px] text-slate-400">融資餘額</div>
-                <div className="text-xs font-bold text-slate-100 tabular-nums mt-0.5">
-                  {latestMargin.marginBalance.toLocaleString('en-US')}
+              <InfoTooltip
+                as="div"
+                guide={{
+                  title: '融資餘額（散戶槓桿籌碼）',
+                  verdict:
+                    latestMargin.marginChange <= -200
+                      ? `單日融資大減 ${formatSignedInt(latestMargin.marginChange)} 張，散戶停損退場、浮額明顯洗淨；若同時處 KD 超賣區，v1.0 回測 5 日反彈勝率達 66.5%～73.3%。`
+                      : latestMargin.marginChange >= 200
+                        ? `單日融資增加 ${formatSignedInt(latestMargin.marginChange)} 張，散戶槓桿進場追價；若股價滯漲須提防籌碼凌亂。`
+                        : `最新融資增減 ${formatSignedInt(latestMargin.marginChange)} 張，餘額變化平穩。`,
+                  meaning: '融資代表散戶借錢買股。通常「資減」代表籌碼沉澱變乾淨、「資增」代表散戶擁擠。',
+                }}
+              >
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    融資餘額
+                  </div>
+                  <div className="text-xs font-bold text-slate-100 tabular-nums mt-0.5">
+                    {latestMargin.marginBalance.toLocaleString('en-US')}
+                  </div>
+                  <div className={`text-[10px] tabular-nums ${valClass(latestMargin.marginChange)}`}>
+                    {formatSignedInt(latestMargin.marginChange)}
+                  </div>
                 </div>
-                <div className={`text-[10px] tabular-nums ${valClass(latestMargin.marginChange)}`}>
-                  {formatSignedInt(latestMargin.marginChange)}
+              </InfoTooltip>
+
+              <InfoTooltip
+                as="div"
+                guide={{
+                  title: '融券餘額（市場放空籌碼）',
+                  verdict:
+                    latestMargin.shortChange >= 50
+                      ? `單日融券增加 ${formatSignedInt(latestMargin.shortChange)} 張，空單進場佈局；若股價不跌反漲，容易成為潛在軋空燃料。`
+                      : latestMargin.shortChange <= -50
+                        ? `單日融券減少 ${formatSignedInt(latestMargin.shortChange)} 張，空單偏向回補了結，短線空方壓力減輕。`
+                        : `融券餘額 ${latestMargin.shortBalance.toLocaleString('en-US')} 張（${formatSignedInt(latestMargin.shortChange)}），空單變化不大。`,
+                  meaning: '融券代表市場借券放空張數，需對照股價走勢判斷是「看空壓盤」還是「誘空軋空」。',
+                }}
+              >
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    融券餘額
+                  </div>
+                  <div className="text-xs font-bold text-slate-100 tabular-nums mt-0.5">
+                    {latestMargin.shortBalance.toLocaleString('en-US')}
+                  </div>
+                  <div className={`text-[10px] tabular-nums ${valClass(latestMargin.shortChange)}`}>
+                    {formatSignedInt(latestMargin.shortChange)}
+                  </div>
                 </div>
-              </div>
-              <div className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-                <div className="text-[10px] text-slate-400">融券餘額</div>
-                <div className="text-xs font-bold text-slate-100 tabular-nums mt-0.5">
-                  {latestMargin.shortBalance.toLocaleString('en-US')}
+              </InfoTooltip>
+
+              <InfoTooltip
+                as="div"
+                guide={{
+                  title: '券資比（融券 ÷ 融資）',
+                  verdict:
+                    latestMargin.shortRatio >= 20
+                      ? `券資比高達 ${latestMargin.shortRatio.toFixed(2)}%（≥20% 警戒區），空單相對融資比例高，股價波動容易加劇（強勢易軋空、弱勢易續殺）。`
+                      : latestMargin.shortRatio >= 10
+                        ? `券資比 ${latestMargin.shortRatio.toFixed(2)}%，具一定空單水位，可觀察是否持續攀升。`
+                        : `券資比僅 ${latestMargin.shortRatio.toFixed(2)}%，空單比重極低，目前無明顯軋空結構。`,
+                  formula: '融券餘額 ÷ 融資餘額 × 100%。',
+                  meaning: '一般 > 20% 視為高券資比，除權息或強制回補日前常引發軋空波動。',
+                }}
+              >
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    券資比
+                  </div>
+                  <div className="text-xs font-bold text-amber-300 tabular-nums mt-0.5">
+                    {latestMargin.shortRatio.toFixed(2)}%
+                  </div>
+                  <div className="text-[10px] text-slate-500">{latestMargin.date.slice(5)}</div>
                 </div>
-                <div className={`text-[10px] tabular-nums ${valClass(latestMargin.shortChange)}`}>
-                  {formatSignedInt(latestMargin.shortChange)}
-                </div>
-              </div>
-              <div className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-                <div className="text-[10px] text-slate-400">券資比</div>
-                <div className="text-xs font-bold text-amber-300 tabular-nums mt-0.5">
-                  {latestMargin.shortRatio.toFixed(2)}%
-                </div>
-                <div className="text-[10px] text-slate-500">{latestMargin.date.slice(5)}</div>
-              </div>
+              </InfoTooltip>
             </div>
 
             <div className="max-h-44 overflow-y-auto">
@@ -217,25 +401,74 @@ export function ChipsPanel({ chips, loading, error, colorMode }: ChipsPanelProps
 
         {whale ? (
           <>
+            {whaleVerdict && (
+              <div className="mb-2.5 rounded-md bg-sky-500/8 border border-sky-500/25 px-2.5 py-1.5 text-[11px] text-slate-200 leading-snug">
+                <span className="text-sky-300 font-semibold mr-1">✦ AI 判讀：</span>
+                {whaleVerdict}
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2 mb-3 text-center">
-              <div className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-                <div className="text-[10px] text-slate-400">≥400張 大戶</div>
-                <div className="text-sm font-bold text-purple-300 tabular-nums mt-0.5">
-                  {whale.over400Pct.toFixed(1)}%
+              <InfoTooltip
+                as="div"
+                guide={{
+                  title: '≥400 張大戶持股比例',
+                  verdict:
+                    whale.over400Pct >= 70
+                      ? `大戶持股高達 ${whale.over400Pct.toFixed(1)}%，籌碼高度鎖定在大股東與機構手中，籌碼結構非常穩定。`
+                      : whale.over400Pct >= 50
+                        ? `大戶持股 ${whale.over400Pct.toFixed(1)}%，屬中上集中度，籌碼結構尚稱穩健。`
+                        : `大戶持股僅 ${whale.over400Pct.toFixed(1)}%，籌碼相對分散在散戶手中，上攻需較大買盤推動。`,
+                  meaning: '來自集保結算所（TDCC）每週五公布的股權分散表，比例越高代表主力鎖碼度越高。',
+                }}
+              >
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    ≥400張 大戶
+                  </div>
+                  <div className="text-sm font-bold text-purple-300 tabular-nums mt-0.5">
+                    {whale.over400Pct.toFixed(1)}%
+                  </div>
                 </div>
-              </div>
-              <div className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-                <div className="text-[10px] text-slate-400">≥1000張 超大戶</div>
-                <div className="text-sm font-bold text-sky-300 tabular-nums mt-0.5">
-                  {whale.over1000Pct.toFixed(1)}%
+              </InfoTooltip>
+
+              <InfoTooltip
+                as="div"
+                guide={{
+                  title: '≥1000 張超大戶持股比例',
+                  verdict:
+                    whale.over1000Pct >= 60
+                      ? `千張超大戶持有 ${whale.over1000Pct.toFixed(1)}%，屬於大型法人、公司派或長線資金主導的籌碼結構。`
+                      : `千張超大戶持有 ${whale.over1000Pct.toFixed(1)}%，籌碼分布較平均。`,
+                  meaning: '代表公司董監事、外資長線基金與超級大戶的持股比重。',
+                }}
+              >
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    ≥1000張 超大戶
+                  </div>
+                  <div className="text-sm font-bold text-sky-300 tabular-nums mt-0.5">
+                    {whale.over1000Pct.toFixed(1)}%
+                  </div>
                 </div>
-              </div>
-              <div className="rounded bg-[#131722] border border-[#232936] py-1.5 px-1">
-                <div className="text-[10px] text-slate-400">總股東人數</div>
-                <div className="text-sm font-bold text-slate-100 tabular-nums mt-0.5">
-                  {whale.totalShareholders.toLocaleString('en-US')}
+              </InfoTooltip>
+
+              <InfoTooltip
+                as="div"
+                guide={{
+                  title: '總股東人數',
+                  verdict: `最新一週總股東人數為 ${whale.totalShareholders.toLocaleString('en-US')} 人，可搭配「≥400張大戶%」觀察籌碼是集中還是分散。`,
+                  meaning: '一般而言，大戶持股上升且總股東人數減少，代表籌碼正由散戶流向大戶手中（偏多訊號）。',
+                }}
+              >
+                <div className="rounded bg-[#131722] border border-[#232936] hover:border-[#363e52] transition-colors py-1.5 px-1 cursor-help">
+                  <div className="text-[10px] text-slate-400 underline decoration-dotted decoration-slate-600 underline-offset-2">
+                    總股東人數
+                  </div>
+                  <div className="text-sm font-bold text-slate-100 tabular-nums mt-0.5">
+                    {whale.totalShareholders.toLocaleString('en-US')}
+                  </div>
                 </div>
-              </div>
+              </InfoTooltip>
             </div>
 
             <div className="space-y-2">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, FolderPlus, GripVertical, Plus, Trash2, X } from 'lucide-react'
 import type { ColorMode, StockQuote, WatchlistGroup } from '../types'
 import { formatLots, formatPrice, formatSigned, getTrendColors } from '../utils/format'
@@ -18,6 +18,7 @@ interface WatchlistProps {
   onRemoveStock: (symbol: string) => void
   onReorderStock: (fromSymbol: string, toSymbol: string) => void
   colorMode: ColorMode
+  searchSlot?: ReactNode
 }
 
 export function Watchlist({
@@ -33,6 +34,7 @@ export function Watchlist({
   onRemoveStock,
   onReorderStock,
   colorMode,
+  searchSlot,
 }: WatchlistProps) {
   const colors = getTrendColors(colorMode)
   const stripRef = useRef<HTMLDivElement>(null)
@@ -95,9 +97,10 @@ export function Watchlist({
   }
 
   return (
-    <div className="rounded-lg bg-[#131722] border border-[#232936] flex flex-col overflow-hidden">
-      {/* Custom Group Tabs */}
-      <div className="px-2.5 pt-2 pb-1.5 border-b border-[#232936] flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+    <div className="rounded-lg bg-[#131722] border border-[#232936] flex flex-col">
+      {/* Custom Group Tabs + Inline Search */}
+      <div className="px-2.5 pt-2 pb-1.5 border-b border-[#232936] flex flex-wrap sm:flex-nowrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0 flex-1">
         <button
           type="button"
           onClick={() => onSelectGroup('ALL')}
@@ -182,6 +185,10 @@ export function Watchlist({
             <FolderPlus className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">新群組</span>
           </button>
+        )}
+        </div>
+        {searchSlot && (
+          <div className="w-full sm:w-56 lg:w-52 xl:w-60 shrink-0">{searchSlot}</div>
         )}
       </div>
 
