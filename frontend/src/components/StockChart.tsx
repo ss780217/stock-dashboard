@@ -309,6 +309,7 @@ export function StockChart({
   const mainContainerRef = useRef<HTMLDivElement>(null)
   const subContainerRef = useRef<HTMLDivElement>(null)
   const monthLinesRef = useRef<HTMLDivElement>(null)
+  const srRailRef = useRef<HTMLDivElement>(null)
   const mainChartRef = useRef<IChartApi | null>(null)
   const subChartRef = useRef<IChartApi | null>(null)
 
@@ -738,42 +739,6 @@ export function StockChart({
         frag.appendChild(line)
       }
 
-      // 1b. Left-edge subtle labels for horizontal S/R lines (keeps latest candles on right 100% clear)
-      if (showSR && candleSeries) {
-        const srItems: { price: number; label: string; color: string }[] = []
-        if (overlays.sr.resistance20 !== null) {
-          srItems.push({ price: overlays.sr.resistance20, label: '20日壓', color: '#fda4af' })
-        }
-        if (overlays.sr.support20 !== null) {
-          srItems.push({ price: overlays.sr.support20, label: '20日撐', color: '#6ee7b7' })
-        }
-        if (overlays.sr.volKeyPrice !== null && overlays.sr.volKeyLabel) {
-          srItems.push({
-            price: overlays.sr.volKeyPrice,
-            label: overlays.sr.volKeyLabel,
-            color: overlays.sr.volKeyLabel === '爆量撐' ? '#fcd34d' : '#d8b4fe',
-          })
-        }
-        for (const item of srItems) {
-          const py = candleSeries.priceToCoordinate(item.price)
-          if (py === null || py < 6 || py > mainH - 28) continue
-          const tag = document.createElement('div')
-          tag.textContent = item.label
-          tag.style.position = 'absolute'
-          tag.style.left = '6px'
-          tag.style.top = `${Math.round(py - 9)}px`
-          tag.style.padding = '0px 4px'
-          tag.style.borderRadius = '3px'
-          tag.style.fontSize = '9px'
-          tag.style.fontWeight = '600'
-          tag.style.lineHeight = '14px'
-          tag.style.background = 'rgba(14, 18, 26, 0.78)'
-          tag.style.color = item.color
-          tag.style.border = `1px solid ${item.color}44`
-          frag.appendChild(tag)
-        }
-      }
-
       // 2. TradingView-style bottom-rail circular calendar icons (營 / 息 / 法)
       if (history.events && history.events.length > 0) {
         let lastEvX = -999
@@ -785,7 +750,8 @@ export function StockChart({
           lastEvX = x
 
           const badge = document.createElement('div')
-          badge.textContent = ev.short
+          badge.textContent =
+            ev.type === 'dividend' ? '息' : ev.type === 'conference' || ev.type === 'earnings' ? '法' : '營'
           badge.style.position = 'absolute'
           badge.style.left = `${Math.round(x)}px`
           badge.style.top = `${Math.max(8, mainH - 22)}px`
@@ -909,6 +875,75 @@ export function StockChart({
 
       container.innerHTML = ''
       container.appendChild(frag)
+
+      // 4. Dedicated Left Y-Axis Rail for S/R Labels (outside candlestick plot area)
+      const rail = srRailRef.current
+      if (rail) {
+        if (!showSR || !candleSeries) {
+          rail.innerHTML = ''
+        } else {
+          const srItems: { price: number; label: string; bg: string; fg: string }[] = []
+          if (overlays.sr.resistance20 !== null) {
+            srItems.push({
+              price: overlays.sr.resistance20,
+              label: '20日壓',
+              bg: '#f6465d',
+              fg: '#ffffff',
+            })
+          }
+          if (overlays.sr.support20 !== null) {
+            srItems.push({
+              price: overlays.sr.support20,
+              label: '20日撐',
+              bg: '#0ecb81',
+              fg: '#041c12',
+            })
+          }
+          if (overlays.sr.volKeyPrice !== null && overlays.sr.volKeyLabel) {
+            const isSup = overlays.sr.volKeyLabel === '爆量撐'
+            srItems.push({
+              price: overlays.sr.volKeyPrice,
+              label: overlays.sr.volKeyLabel,
+              bg: isSup ? '#f59e0b' : '#a855f7',
+              fg: isSup ? '#1a1002' : '#ffffff',
+            })
+          }
+
+          const positioned = srItems
+            .map((it) => ({ ...it, py: candleSeries.priceToCoordinate(it.price) }))
+            .filter((it): it is typeof it & { py: number } => it.py !== null && it.py >= 6 && it.py <= mainH - 12)
+            .sort((a, b) => a.py - b.py)
+
+          const railFrag = document.createDocumentFragment()
+          let prevTop = -999
+          for (const it of positioned) {
+            let top = Math.round(it.py - 8)
+            if (top < prevTop + 17) top = prevTop + 17
+            top = Math.max(2, Math.min(mainH - 18, top))
+            prevTop = top
+
+            const tag = document.createElement('div')
+            tag.textContent = it.label
+            tag.style.position = 'absolute'
+            tag.style.left = '2px'
+            tag.style.right = '2px'
+            tag.style.top = `${top}px`
+            tag.style.height = '16px'
+            tag.style.borderRadius = '3px'
+            tag.style.display = 'flex'
+            tag.style.alignItems = 'center'
+            tag.style.justifyContent = 'center'
+            tag.style.fontSize = '10px'
+            tag.style.fontWeight = '700'
+            tag.style.lineHeight = '1'
+            tag.style.background = it.bg
+            tag.style.color = it.fg
+            railFrag.appendChild(tag)
+          }
+          rail.innerHTML = ''
+          rail.appendChild(railFrag)
+        }
+      }
     }
 
     // Sync time scales between main & sub chart
@@ -1630,23 +1665,32 @@ export function StockChart({
       )}
 
       {/* Main Chart + Sub Chart */}
-      <div className="relative rounded-md border border-[#1e2433] bg-[#0e121a] overflow-hidden">
-        <div ref={monthLinesRef} className="pointer-events-none absolute inset-0 z-[4]" />
-        {loading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[#0e121a]/80 z-10">
-            <div className="flex items-center gap-2 text-xs text-slate-300">
-              <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-              載入技術走勢中...
-            </div>
-          </div>
-        )}
-        {error && !loading && (
-          <div className="absolute inset-0 flex items-center justify-center text-xs text-red-400 z-10">
-            {error}
+      <div className="relative rounded-md border border-[#1e2433] bg-[#0e121a] overflow-hidden flex">
+        {/* Dedicated Left Y-Axis Rail for S/R Labels (outside candlestick plot area) */}
+        {!isIntraday && showSR && (
+          <div className="w-[46px] shrink-0 border-r border-[#1e2433] bg-[#0b0e14] flex flex-col select-none">
+            <div ref={srRailRef} className="relative w-full h-[270px] sm:h-[320px]" />
+            <div className="flex-1 border-t border-[#1e2433]" />
           </div>
         )}
 
-        <div ref={mainContainerRef} className="w-full h-[270px] sm:h-[320px]" />
+        <div className="relative flex-1 min-w-0">
+          <div ref={monthLinesRef} className="pointer-events-none absolute inset-0 z-[4]" />
+          {loading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0e121a]/80 z-10">
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                載入技術走勢中...
+              </div>
+            </div>
+          )}
+          {error && !loading && (
+            <div className="absolute inset-0 flex items-center justify-center text-xs text-red-400 z-10">
+              {error}
+            </div>
+          )}
+
+          <div ref={mainContainerRef} className="w-full h-[270px] sm:h-[320px]" />
 
         {/* Sub-indicator Switcher Header */}
         <div className="px-2.5 py-1 border-t border-[#1e2433] bg-[#111622] flex items-center justify-between">
@@ -1787,7 +1831,8 @@ export function StockChart({
           )}
         </div>
 
-        <div ref={subContainerRef} className="w-full h-[110px] sm:h-[125px]" />
+          <div ref={subContainerRef} className="w-full h-[110px] sm:h-[125px]" />
+        </div>
       </div>
 
       {/* Compact 買賣五檔 (when TWSE MIS order book data is available) */}
