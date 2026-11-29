@@ -284,6 +284,8 @@ export interface ScreenerItem {
   revMomPct?: number | null
   isRev12mHigh?: boolean
   isRevHighYoy20?: boolean
+  whale4wDelta?: number | null
+  isRevWhaleBreakout?: boolean
   nextDayDate?: string | null
   nextDayReturnPct?: number | null
   after5dReturnPct?: number | null

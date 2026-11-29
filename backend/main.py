@@ -2350,6 +2350,96 @@ def _load_monthly_revenue_map(as_of: str | None = None) -> dict[str, dict[str, A
     return features
 
 
+def _fetch_one_tdcc_weekly(code: str) -> tuple[str, list[dict[str, Any]]]:
+    """Fetch weekly >=400 lots TDCC history for one stock (used for 4-week whale accumulation delta)."""
+    import io as _io
+    import re as _re
+
+    url = f"https://norway.twsthr.info/StockHolders.aspx?stock={code}"
+    try:
+        r = httpx.get(url, timeout=10.0, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            return code, []
+        dfs = pd.read_html(_io.StringIO(r.text))
+        target = next((df for df in dfs if len(df) > 20 and df.shape[1] >= 14), None)
+        if target is None:
+            return code, []
+        rows: list[dict[str, Any]] = []
+        for _, row in target.iterrows():
+            ds = str(row.iloc[2]).strip()
+            if not _re.match(r"^\d{8}$", ds):
+                continue
+            date_fmt = f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}"
+            if date_fmt < "2024-09-01":
+                continue
+            raw_w = str(row.iloc[7]).strip().replace(",", "").replace("%", "")
+            try:
+                w400 = float(raw_w)
+            except ValueError:
+                continue
+            rows.append({"date": date_fmt, "w400": w400})
+        rows.sort(key=lambda x: x["date"])
+        return code, rows
+    except Exception:
+        return code, []
+
+
+def _load_whale_4w_delta_map(codes: list[str], as_of: str | None = None) -> dict[str, float]:
+    """
+    Compute 4-week >=400 lots whale shareholding change (percentage points) for candidate codes
+    using zero-lookahead weekly TDCC history (cached on disk in backend/data/tdcc_weekly_cache.json).
+    """
+    if not codes:
+        return {}
+    ref_date = as_of or datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    disk_file = Path(__file__).resolve().parent / "data" / "tdcc_weekly_cache.json"
+    disk_data: dict[str, list[dict[str, Any]]] = {}
+    if disk_file.exists():
+        try:
+            disk_data = json.loads(disk_file.read_text(encoding="utf-8"))
+        except Exception:
+            disk_data = {}
+
+    # Refresh any candidate missing or older than 8 days from ref_date
+    ref_dt = datetime.strptime(ref_date, "%Y-%m-%d")
+    to_fetch: list[str] = []
+    for c in codes:
+        wlist = disk_data.get(c)
+        if not wlist or len(wlist) < 5:
+            to_fetch.append(c)
+        else:
+            last_dt = datetime.strptime(wlist[-1]["date"], "%Y-%m-%d")
+            if (ref_dt - last_dt).days > 8 and not as_of:
+                to_fetch.append(c)
+
+    if to_fetch:
+        updated = False
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for code, rows in pool.map(_fetch_one_tdcc_weekly, to_fetch):
+                if rows:
+                    disk_data[code] = rows
+                    updated = True
+        if updated:
+            try:
+                disk_file.parent.mkdir(parents=True, exist_ok=True)
+                disk_file.write_text(json.dumps(disk_data, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+    deltas: dict[str, float] = {}
+    for c in codes:
+        wlist = disk_data.get(c)
+        if not wlist or len(wlist) < 5:
+            continue
+        # Latest weekly report strictly <= ref_date (zero lookahead)
+        valid = [w for w in wlist if w["date"] <= ref_date]
+        if len(valid) < 5:
+            continue
+        delta_4w = float(valid[-1]["w400"]) - float(valid[-5]["w400"])
+        deltas[c] = round(delta_4w, 2)
+    return deltas
+
+
 def _load_screener_universe(force_refresh: bool = False, as_of: str | None = None) -> dict[str, Any]:
     """Fetch last 6 TWSE trading days up to as_of + BWIBBU valuation + TDCC whale % for full-market screening."""
     cache_key = f"tw_screener_universe:{as_of or 'latest'}"
@@ -2421,6 +2511,14 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
         )[:180]
     ]
     tech_map = _load_screener_technicals(top_liquid_codes, as_of=as_of_date, force_refresh=force_refresh)
+
+    # Compute 4-week >=400 lots whale delta for revenue-12M-high + above-MA20 candidates (EXP-011)
+    rev_whale_candidates = [
+        c
+        for c in top_liquid_codes
+        if (rev_map.get(c) or {}).get("isRev12mHigh") and (tech_map.get(c) or {}).get("aboveMa20") is True
+    ]
+    whale_4w_map = _load_whale_4w_delta_map(rev_whale_candidates, as_of=as_of_date)
 
     items: list[dict[str, Any]] = []
     for code, mi in latest_mi.items():
@@ -2599,6 +2697,13 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
                 "revMomPct": (rev_map.get(code) or {}).get("revMomPct"),
                 "isRev12mHigh": bool((rev_map.get(code) or {}).get("isRev12mHigh", False)),
                 "isRevHighYoy20": bool((rev_map.get(code) or {}).get("isRevHighYoy20", False)),
+                "whale4wDelta": whale_4w_map.get(code),
+                "isRevWhaleBreakout": bool(
+                    (rev_map.get(code) or {}).get("isRev12mHigh")
+                    and tech_info.get("aboveMa20") is True
+                    and whale_4w_map.get(code) is not None
+                    and whale_4w_map[code] >= 2.0
+                ),
             }
         )
 
@@ -2784,7 +2889,7 @@ def get_screener(
 
     ai_bull_matches = [it for it in base_items if (it.get("aiScore") or 0) >= 4]
     ai_bear_matches = [it for it in base_items if (it.get("aiScore") or 0) <= -3]
-    rev_12m_high_matches = [it for it in base_items if it.get("isRevHighYoy20")]
+    rev_12m_high_matches = [it for it in base_items if it.get("isRevWhaleBreakout")]
     margin_triple_buy_matches = [it for it in base_items if it["isMarginTripleBuy"]]
     margin_inst_buy_matches = [it for it in base_items if it["isMarginInstBuy"]]
     margin_flush_oversold_matches = [it for it in base_items if it["isMarginFlushOversold"]]
@@ -2831,7 +2936,7 @@ def get_screener(
     elif strategy == "rev_12m_high":
         filtered = sorted(
             rev_12m_high_matches,
-            key=lambda x: (x.get("revYoyPct") or -999, x["total5d"], x["tradeValue"]),
+            key=lambda x: (x.get("whale4wDelta") or -999, x.get("revYoyPct") or -999, x["tradeValue"]),
             reverse=True,
         )
     elif strategy == "margin_triple_buy":

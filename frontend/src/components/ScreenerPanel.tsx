@@ -104,15 +104,15 @@ const QUANT_COMBO_TABS: {
   },
   {
     key: 'rev_12m_high',
-    label: '營收創12M新高',
-    winBadge: '20日均 +5.41%',
-    desc: '【20日月波段基本面】官方 MOPS 最新月營收創近 12 個月新高且年增 YoY ≥ +20%，EXP-009 2年期實測 20 日均報翻倍 (+5.41% vs 基準 +2.72%)',
+    label: '營收大戶主升段',
+    winBadge: '20日勝62.5% · +10.2%',
+    desc: '【20日多頭主升段】官方月營收創12個月新高 ＋ 400張大戶近4週吃貨 ≥ +2% ＋ 站上月線，EXP-011 2年期實測零衰減（大盤多頭勝率 64.7%）',
     icon: Trophy,
     guide: {
-      title: '營收創12M新高（EXP-009 2年期回測 20日淨勝 57.9% / 淨均報 +5.41%）',
-      formula: '最新已公布官方月營收（嚴格 11 號後生效）創近 12 個月新高 ＋ 年增率 YoY ≥ +20%。',
-      meaning: '短線 5 日無超額勝率，但持有 20 個交易日（月波段）多頭盤 58.2% / 空頭盤 57.1% 雙盤打敗基準，報酬為隨機買進（+2.72%）的 2 倍（n=782）。',
-      usage: '適合中線波段（約 1 個月）基本面選股，不建議當成隔日沖或 5 日短線訊號。',
+      title: '營收大戶主升段（EXP-011 2年期回測 20日淨勝 62.5% / 淨均報 +10.23%）',
+      formula: '最新官方月營收（11號後生效）創近 12 個月新高 ＋ 集保 400 張以上大戶近 4 週持股增加 ≥ +2.0% ＋ 股價站上月線 MA20。',
+      meaning: '2年期樣本內 62.6% → 樣本外 62.4%（零衰減，n=320），20日淨均報 +10.23%（樣本外 +10.71%），為大盤基準 (+2.91%) 的 3.5 倍。',
+      usage: '屬於純正「多頭主升段」20 日月波段策略（大盤多頭勝率 64.7%），若大盤跌破月線進入修正期（空頭勝率 39.3%）應減碼或觀望。',
     },
   },
 ]
@@ -295,7 +295,7 @@ export function ScreenerPanel({
     (item: ScreenerItem) => {
       if (strategy === 'ai_bull') return (item.aiScore ?? 0) * 1000 + item.total5d
       if (strategy === 'ai_bear') return -(item.aiScore ?? 0) * 1000 + (item.marginUtilPct ?? 0)
-      if (strategy === 'rev_12m_high') return item.revYoyPct ?? -Infinity
+      if (strategy === 'rev_12m_high') return (item.whale4wDelta ?? -999) * 100 + (item.revYoyPct ?? 0)
       if (strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold') return -(item.marginChgPct ?? 0)
       if (strategy === 'margin_inst_buy') return (item.marginDownStreak ?? 0) * 100 - (item.kVal ?? 99)
       if (strategy === 'high_margin_surge') return item.marginUtilPct ?? -Infinity
@@ -367,10 +367,10 @@ export function ScreenerPanel({
         }
       : strategy === 'rev_12m_high'
         ? {
-            label: '營收 YoY / MoM',
+            label: '大戶4週 / 營收YoY',
             guide: {
-              title: '最新官方月營收年增率 / 月增率（MOPS）',
-              text: '上方為最新已公布月份營收年增率 YoY%；下方為所屬月份與月增率 MoM%（皆為創近 12 個月新高且 YoY≥20% 標的）。',
+              title: '400張大戶近4週吃貨幅度 & 最新月營收 YoY%',
+              text: '上方為集保 ≥400 張大戶近 4 週持股比例增減（≥+2.0% 代表主力大幅吸籌）；下方為最新創 12 個月新高之月營收年增率 YoY%。',
             },
           }
         : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
@@ -1201,11 +1201,11 @@ export function ScreenerPanel({
                         ) : strategy === 'rev_12m_high' ? (
                           <div>
                             <div className="font-bold font-mono text-rose-300">
-                              YoY {formatSigned(item.revYoyPct, '%', 1)}
+                              大戶4週 {formatSigned(item.whale4wDelta, '%', 2)}
                             </div>
                             <div className="text-[10px] text-slate-400 font-mono">
                               {item.revYm ? `${item.revYm.slice(5)}月 ` : ''}
-                              MoM {formatSigned(item.revMomPct, '%', 1)}
+                              YoY {formatSigned(item.revYoyPct, '%', 1)}
                             </div>
                           </div>
                         ) : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold' ? (
