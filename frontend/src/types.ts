@@ -186,6 +186,8 @@ export interface WatchlistGroup {
 }
 
 export type ScreenerStrategy =
+  | 'ai_bull'
+  | 'ai_bear'
   | 'margin_triple_buy'
   | 'margin_inst_buy'
   | 'margin_flush_oversold'
@@ -221,6 +223,9 @@ export interface ScreenerItem {
   aboveMa20?: boolean | null
   isHotSector?: boolean
   isWeakSector?: boolean
+  aiScore?: number
+  aiBadge?: string
+  aiFactors?: string[]
   exchange: string
   isEtf: boolean
   price: number
@@ -411,4 +416,33 @@ export interface AlertsResponse {
     lastScanAt: number | null
     scanCount: number
   }
+}
+
+export interface GeminiModelOption {
+  id: string
+  label: string
+}
+
+export interface GeminiConfigStatus {
+  configured: boolean
+  maskedKey: string
+  source: 'file' | 'env' | 'none'
+  model: string
+  useSearch: boolean
+  availableModels: GeminiModelOption[]
+}
+
+export interface GeminiSource {
+  title: string
+  uri: string
+}
+
+export interface GeminiAnalysisResult {
+  symbol: string
+  model: string
+  text: string
+  sources: GeminiSource[]
+  grounded: boolean
+  cached: boolean
+  generatedAt: string
 }

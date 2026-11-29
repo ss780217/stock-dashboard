@@ -21,6 +21,15 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+try:
+    from dotenv import load_dotenv
+
+    _base_dir = Path(__file__).resolve().parent
+    load_dotenv(_base_dir.parent / ".env", override=False)
+    load_dotenv(_base_dir / ".env", override=False)
+except Exception:
+    pass
+
 TW_TZ = timezone(timedelta(hours=8))
 
 @asynccontextmanager
@@ -59,6 +68,18 @@ ALERTS_CONFIG_FILE = Path(
         str(Path(__file__).resolve().parent / "data" / "alerts.json"),
     )
 )
+GEMINI_CONFIG_FILE = Path(
+    os.getenv(
+        "GEMINI_CONFIG_FILE",
+        str(Path(__file__).resolve().parent / "data" / "gemini_config.json"),
+    )
+)
+GEMINI_CACHE_TTL = 900  # 15 minutes per (symbol, model)
+GEMINI_ALLOWED_MODELS = [
+    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash（快速均衡・推薦）"},
+    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro（深度推理）"},
+    {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash（輕量高速）"},
+]
 UPSTASH_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
 UPSTASH_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
 UPSTASH_WATCHLIST_KEY = os.getenv("UPSTASH_WATCHLIST_KEY", "stockpulse:watchlist_v1").strip()
@@ -2469,8 +2490,74 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 
     for it in items:
         sec = it.get("sector") or ""
-        it["isHotSector"] = sec in hot_sector_names
-        it["isWeakSector"] = sec in weak_sector_names
+        is_hot = sec in hot_sector_names
+        is_weak = sec in weak_sector_names
+        it["isHotSector"] = is_hot
+        it["isWeakSector"] = is_weak
+
+        # EXP-008 Calibrated Multi-Factor AI Score (Backtest Standard v1.0, exact parity with quantEngine.ts)
+        ai_score = 0
+        ai_factors: list[str] = []
+        k_val = it.get("kVal")
+        is_kd_ov = k_val is not None and k_val < 25.0
+        is_kd_ob = k_val is not None and k_val > 80.0
+        is_mg_flush = (it.get("marginChgPct") or 0.0) <= -5.0 and (it.get("marginChg") or 0) <= -200
+        mg_down3 = (it.get("marginDownStreak") or 0) >= 3
+        has_bull = bool(it["isMarginTripleBuy"] or it["isMarginInstBuy"] or it["isMarginFlushOversold"])
+        has_bear = bool(it["isHighMarginSurge"] or it["isBearMktUp3"] or it["isDivOverbought"])
+        is_up3 = (it.get("upStreak") or 0) >= 3
+        is_surge5d = it.get("return5d") is not None and float(it["return5d"]) >= 8.0
+        is_high_mg_util = (it.get("marginUtilPct") or 0.0) >= 40.0
+
+        if has_bull:
+            ai_score += 3
+            ai_factors.append("+3 v1.0多方訊號")
+        if is_mg_flush or mg_down3:
+            ai_score += 1
+            ai_factors.append("+1 融資急減" if is_mg_flush else "+1 融資連3減")
+        if is_kd_ov:
+            ai_score += 1
+            ai_factors.append(f"+1 KD超賣(K{k_val:.0f})")
+        if market_above_ma20 is True and (market_breadth_pct is None or (45.0 <= market_breadth_pct <= 75.0)):
+            ai_score += 1
+            ai_factors.append("+1 大盤廣度健康")
+        if is_hot and not is_kd_ob:
+            ai_score += 1
+            ai_factors.append(f"+1 風口({sec})")
+
+        if has_bear:
+            ai_score -= 3
+            ai_factors.append("-3 v1.0避雷訊號")
+        if market_breadth_pct is not None and market_breadth_pct < 40.0 and is_up3:
+            ai_score -= 2
+            ai_factors.append("-2 弱盤逆漲3日")
+        if market_breadth_pct is not None and (market_breadth_pct < 40.0 or market_breadth_pct > 75.0):
+            ai_score -= 1
+            ai_factors.append("-1 廣度偏弱" if market_breadth_pct < 40.0 else "-1 廣度過熱")
+        elif market_above_ma20 is False and market_breadth_pct is None:
+            ai_score -= 1
+            ai_factors.append("-1 大盤破月線")
+        if is_high_mg_util or (is_kd_ob and is_surge5d):
+            ai_score -= 1
+            ai_factors.append("-1 高融資使用率" if is_high_mg_util else "-1 高檔急漲過熱")
+        if is_weak:
+            ai_score -= 1
+            ai_factors.append(f"-1 弱勢({sec})")
+
+        if ai_score >= 4:
+            ai_badge = "強烈偏多"
+        elif ai_score >= 2:
+            ai_badge = "偏多觀察"
+        elif ai_score >= 0:
+            ai_badge = "中性觀望"
+        elif ai_score >= -2:
+            ai_badge = "偏弱保守"
+        else:
+            ai_badge = "高檔警戒"
+
+        it["aiScore"] = ai_score
+        it["aiBadge"] = ai_badge
+        it["aiFactors"] = ai_factors
 
     universe = {
         "asOfDate": as_of_date,
@@ -2492,8 +2579,8 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 @app.get("/api/screener")
 def get_screener(
     strategy: str = Query(
-        "margin_flush_oversold",
-        pattern="^(margin_triple_buy|margin_inst_buy|margin_flush_oversold|high_margin_surge|triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
+        "ai_bull",
+        pattern="^(ai_bull|ai_bear|margin_triple_buy|margin_inst_buy|margin_flush_oversold|high_margin_surge|triple_oversold|oversold_inst|squeeze_breakout|div_overbought|up3_upper_shadow|bear_mkt_up3|turnover|institutional|trust_first|volume|co_buy|resonance|rs_leader|value_div)$",
     ),
     investor: str = Query("total", pattern="^(total|foreign|trust)$"),
     min_streak: int = Query(3, ge=1, le=6),
@@ -2517,6 +2604,8 @@ def get_screener(
     streak_field = f"{investor}Streak"
     sum_field = f"{investor}5d"
 
+    ai_bull_matches = [it for it in base_items if (it.get("aiScore") or 0) >= 4]
+    ai_bear_matches = [it for it in base_items if (it.get("aiScore") or 0) <= -3]
     margin_triple_buy_matches = [it for it in base_items if it["isMarginTripleBuy"]]
     margin_inst_buy_matches = [it for it in base_items if it["isMarginInstBuy"]]
     margin_flush_oversold_matches = [it for it in base_items if it["isMarginFlushOversold"]]
@@ -2548,7 +2637,19 @@ def get_screener(
         and it["total5d"] > 0
     ]
 
-    if strategy == "margin_triple_buy":
+    if strategy == "ai_bull":
+        filtered = sorted(
+            ai_bull_matches,
+            key=lambda x: (x.get("aiScore") or 0, x["total5d"], x["tradeValue"]),
+            reverse=True,
+        )
+    elif strategy == "ai_bear":
+        filtered = sorted(
+            ai_bear_matches,
+            key=lambda x: (-(x.get("aiScore") or 0), x["marginUtilPct"] or 0, x["return5d"] or 0),
+            reverse=True,
+        )
+    elif strategy == "margin_triple_buy":
         filtered = sorted(
             margin_triple_buy_matches,
             key=lambda x: (x["total2d"], -(x["marginChgPct"] or 0)),
@@ -2667,6 +2768,8 @@ def get_screener(
         "weakSectors": universe.get("weakSectors", []),
         "strategy": strategy,
         "counts": {
+            "ai_bull": len(ai_bull_matches),
+            "ai_bear": len(ai_bear_matches),
             "margin_triple_buy": len(margin_triple_buy_matches),
             "margin_inst_buy": len(margin_inst_buy_matches),
             "margin_flush_oversold": len(margin_flush_oversold_matches),
@@ -3487,6 +3590,292 @@ async def search_stocks(q: str = Query(..., min_length=1)) -> dict[str, Any]:
         pass
 
     return {"results": results[:10]}
+
+
+# ---------------------------------------------------------------------------
+# Gemini LLM Deep Analysis Endpoints
+# ---------------------------------------------------------------------------
+
+def _mask_api_key(key: str) -> str:
+    k = key.strip()
+    if len(k) <= 8:
+        return "*" * len(k) if k else ""
+    return f"{k[:4]}...{k[-4:]}"
+
+
+def _load_gemini_settings() -> dict[str, Any]:
+    file_cfg: dict[str, Any] = {}
+    if GEMINI_CONFIG_FILE.exists():
+        try:
+            file_cfg = json.loads(GEMINI_CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            file_cfg = {}
+
+    file_key = str(file_cfg.get("apiKey", "") or "").strip()
+    env_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    api_key = file_key or env_key
+    source = "file" if file_key else ("env" if env_key else "none")
+    model = str(file_cfg.get("model") or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    use_search = bool(file_cfg.get("useSearch", True))
+    return {
+        "apiKey": api_key,
+        "source": source,
+        "model": model,
+        "useSearch": use_search,
+    }
+
+
+def _save_gemini_settings(
+    api_key: str | None = None,
+    model: str | None = None,
+    use_search: bool | None = None,
+    clear_key: bool = False,
+) -> dict[str, Any]:
+    existing: dict[str, Any] = {}
+    if GEMINI_CONFIG_FILE.exists():
+        try:
+            existing = json.loads(GEMINI_CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+
+    if clear_key:
+        existing["apiKey"] = ""
+    elif api_key is not None and api_key.strip():
+        existing["apiKey"] = api_key.strip()
+
+    if model is not None and model.strip():
+        existing["model"] = model.strip()
+    if use_search is not None:
+        existing["useSearch"] = bool(use_search)
+
+    GEMINI_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    GEMINI_CONFIG_FILE.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    return _load_gemini_settings()
+
+
+class GeminiConfigPayload(BaseModel):
+    apiKey: str | None = None
+    model: str | None = None
+    useSearch: bool | None = None
+    clearKey: bool = False
+
+
+class GeminiAnalyzePayload(BaseModel):
+    symbol: str
+    name: str
+    code: str
+    quote: dict[str, Any] = Field(default_factory=dict)
+    quantVerdict: dict[str, Any] = Field(default_factory=dict)
+    keyLevels: dict[str, Any] | None = None
+    quantMeta: dict[str, Any] | None = None
+    chips: dict[str, Any] | None = None
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    force: bool = False
+
+
+@app.get("/api/ai/config")
+async def get_ai_config():
+    cfg = _load_gemini_settings()
+    return {
+        "configured": bool(cfg["apiKey"]),
+        "maskedKey": _mask_api_key(cfg["apiKey"]),
+        "source": cfg["source"],
+        "model": cfg["model"],
+        "useSearch": cfg["useSearch"],
+        "availableModels": GEMINI_ALLOWED_MODELS,
+    }
+
+
+@app.put("/api/ai/config")
+async def update_ai_config(payload: GeminiConfigPayload):
+    cfg = _save_gemini_settings(
+        api_key=payload.apiKey,
+        model=payload.model,
+        use_search=payload.useSearch,
+        clear_key=payload.clearKey,
+    )
+    return {
+        "configured": bool(cfg["apiKey"]),
+        "maskedKey": _mask_api_key(cfg["apiKey"]),
+        "source": cfg["source"],
+        "model": cfg["model"],
+        "useSearch": cfg["useSearch"],
+        "availableModels": GEMINI_ALLOWED_MODELS,
+    }
+
+
+def _build_gemini_prompt(p: GeminiAnalyzePayload) -> str:
+    now_str = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M (台北時間)")
+    q = p.quote or {}
+    kl = p.keyLevels or {}
+    qm = p.quantMeta or {}
+    qv = p.quantVerdict or {}
+    chips = p.chips or {}
+    inst = chips.get("institutionalSummary") or {}
+    margin = chips.get("latestMargin") or {}
+    tdcc = chips.get("tdccSummary") or {}
+
+    factors = qv.get("factors") or []
+    factor_str = (
+        "、".join(
+            f"{'+' if f.get('delta', 0) > 0 else ''}{f.get('delta', 0)}分 {f.get('label', '')}"
+            for f in factors
+        )
+        if factors
+        else "無顯著觸發因子"
+    )
+
+    events_str = (
+        "、".join(
+            f"{e.get('date', '')} {e.get('label', '')}({e.get('detail', '')})"
+            for e in (p.events or [])[:5]
+        )
+        if p.events
+        else "近期無標記事件"
+    )
+
+    return f"""你是一位資深台股機構級量化與基本面分析師。請根據以下即時數據（並結合最新公開新聞與產業動態），為投資人撰寫精簡、具體、可直接輔助決策的繁體中文深度分析報告。
+
+【分析時間】{now_str}
+【標的】{p.name} ({p.code} / {p.symbol})｜交易所：{q.get('exchange', '台股')}｜所屬族群：{qm.get('sector') or '未分類'}（{'🔥近5日前3強勢風口族群' if qm.get('isHotSector') else ('🧊弱勢族群' if qm.get('isWeakSector') else '一般族群')}）
+
+【即時行情】
+- 現價：{q.get('price')}｜漲跌：{q.get('change')} ({q.get('changePercent')}%)
+- 開盤：{q.get('open')}｜最高：{q.get('dayHigh')}｜最低：{q.get('dayLow')}｜成交量：{q.get('volume')} 股
+
+【技術面與關鍵位階】
+- 月線(20MA)：{kl.get('ma20')}｜月線乖離：{kl.get('bias20Pct')}%
+- 20日區間位階：{kl.get('pos20Pct')}%（20日高 {kl.get('high20')} / 20日低 {kl.get('low20')}）
+- 日量比(vs 5日均量)：{kl.get('volRatio')}x｜KD(9,3)：K={kl.get('kVal')} / D={kl.get('dVal')}
+- 技術標籤：{qv.get('techTag')}｜大盤環境：{'加權在20MA之上' if qm.get('marketAboveMa20') else '加權在20MA之下'}（市場廣度 {qm.get('marketBreadthPct')}%）
+
+【籌碼面（官方 TWSE / 集保）】
+- 近5日三大法人（張）：外資 {inst.get('foreign5d')}｜投信 {inst.get('trust5d')}｜自營 {inst.get('dealer5d')}｜合計 {inst.get('total5d')}
+- 融資融券：融資餘額 {margin.get('marginBalance')}（日變動 {margin.get('marginChange')}，使用率 {margin.get('marginUtilization')}%）｜融券餘額 {margin.get('shortBalance')}｜券資比 {margin.get('shortMarginRatio')}%
+- 集保大戶(>=400張)：持股比 {tdcc.get('latestBigHolderPct')}%（週變動 {tdcc.get('bigHolderChangePct')}%）
+- 籌碼標籤：{qv.get('chipsTag')}
+
+【本機 EXP-008 量化實證評分（Backtest Standard v1.0 校準）】
+- 綜合評級：{qv.get('badge')}（{qv.get('score')} 分）
+- 歷史參考：{qv.get('histRef')}
+- 觸發因子：{factor_str}
+- 系統初判：{qv.get('summaryText')}
+
+【近期行事曆事件】{events_str}
+
+請嚴格遵守以下輸出格式（繁體中文、總字數控制在 350~500 字內、語氣專業客觀、不要重複抄寫原始表格數字，直接給出洞察與結論）：
+
+### 1. 核心結論與操作建議
+（1~2 句點出多空定位與具體策略：偏多布局 / 拉回觀察 / 觀望 / 逢高減碼）
+
+### 2. 技術與籌碼交叉驗證
+（2~3 點條列：指出「技術面 vs 籌碼面 vs 族群風口」是共振還是背離，以及背後主力意圖）
+
+### 3. 最新消息與關鍵催化劑
+（2 點條列：結合最新市場新聞、營收、法說會或產業趨勢；若無重大新消息請誠實說明以技術籌碼主導）
+
+### 4. 關鍵價位與風險控管
+（給出具體的觀察支撐位、壓力位，以及會推翻上述觀點的失效/停損條件）"""
+
+
+async def _call_gemini_rest(
+    api_key: str,
+    model: str,
+    prompt: str,
+    use_search: bool,
+) -> tuple[str, list[dict[str, str]], bool]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.35,
+            "maxOutputTokens": 1400,
+        },
+    }
+    if use_search:
+        body["tools"] = [{"google_search": {}}]
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(url, params={"key": api_key}, json=body)
+
+        # Fallback once without Google Search grounding if model/key tier rejects tools
+        grounded_used = use_search
+        if resp.status_code == 400 and use_search:
+            body.pop("tools", None)
+            grounded_used = False
+            resp = await client.post(url, params={"key": api_key}, json=body)
+
+    if resp.status_code in (401, 403):
+        raise HTTPException(status_code=401, detail="Gemini API Key 無效或權限不足，請檢查金鑰設定。")
+    if resp.status_code == 429:
+        raise HTTPException(status_code=429, detail="Gemini API 額度已達上限或請求過快，請稍後再試。")
+    if resp.status_code >= 400:
+        err_msg = ""
+        try:
+            err_msg = resp.json().get("error", {}).get("message", "")
+        except Exception:
+            err_msg = resp.text[:200]
+        raise HTTPException(status_code=502, detail=f"Gemini API 回傳錯誤 ({resp.status_code})：{err_msg}")
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise HTTPException(status_code=502, detail="Gemini 未回傳有效分析內容，請稍後再試。")
+
+    cand = candidates[0]
+    parts = (cand.get("content") or {}).get("parts") or []
+    text = "\n".join(str(part.get("text", "")) for part in parts if part.get("text")).strip()
+    if not text:
+        raise HTTPException(status_code=502, detail="Gemini 回傳內容為空，請稍後再試。")
+
+    sources: list[dict[str, str]] = []
+    seen_uri: set[str] = set()
+    grounding = cand.get("groundingMetadata") or {}
+    for chunk in grounding.get("groundingChunks") or []:
+        web = chunk.get("web") or {}
+        uri = str(web.get("uri") or "").strip()
+        title = str(web.get("title") or "").strip()
+        if uri and uri not in seen_uri:
+            seen_uri.add(uri)
+            sources.append({"title": title or uri, "uri": uri})
+
+    return text, sources[:6], bool(grounded_used and sources)
+
+
+@app.post("/api/ai/analyze")
+async def analyze_with_gemini(payload: GeminiAnalyzePayload):
+    cfg = _load_gemini_settings()
+    api_key = cfg["apiKey"]
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="尚未設定 Gemini API Key，請點擊下方設定輸入金鑰或於 .env 設定 GEMINI_API_KEY。",
+        )
+
+    model = cfg["model"]
+    use_search = cfg["useSearch"]
+    sym = payload.symbol.upper()
+    cache_key = f"gemini_ai:{sym}:{model}:{int(use_search)}"
+
+    if not payload.force:
+        cached = _get_cache(cache_key, GEMINI_CACHE_TTL)
+        if cached is not None:
+            return {**cached, "cached": True}
+
+    prompt = _build_gemini_prompt(payload)
+    text, sources, grounded = await _call_gemini_rest(api_key, model, prompt, use_search)
+
+    result = {
+        "symbol": sym,
+        "model": model,
+        "text": text,
+        "sources": sources,
+        "grounded": grounded,
+        "cached": False,
+        "generatedAt": datetime.now(TW_TZ).strftime("%H:%M:%S"),
+    }
+    _set_cache(cache_key, result)
+    return result
 
 
 # Serve built React frontend in single-port mode

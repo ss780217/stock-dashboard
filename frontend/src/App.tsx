@@ -15,6 +15,7 @@ import {
 } from './api'
 import { AlertsPanel } from './components/AlertsPanel'
 import { ChipsPanel } from './components/ChipsPanel'
+import { GeminiSummaryPanel } from './components/GeminiSummaryPanel'
 import { InfoTooltip } from './components/InfoTooltip'
 import { LiveScreenerPanel } from './components/LiveScreenerPanel'
 import { MarketIndices } from './components/MarketIndices'
@@ -822,6 +823,13 @@ export default function App() {
                         </span>
                       )}
                     </div>
+                    <GeminiSummaryPanel
+                      symbol={selectedSymbol}
+                      quote={selectedQuote}
+                      history={freshHistory}
+                      chips={freshChips}
+                      verdict={v}
+                    />
                   </div>
                 )
               })()}

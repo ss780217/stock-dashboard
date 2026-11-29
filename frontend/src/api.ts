@@ -1,6 +1,8 @@
 import type {
   AlertConfig,
   AlertsResponse,
+  GeminiAnalysisResult,
+  GeminiConfigStatus,
   LiveScreenerResponse,
   LiveScreenerStrategy,
   ScreenerInvestor,
@@ -159,5 +161,50 @@ export async function triggerTestAlert(): Promise<AlertsResponse> {
 export async function clearAlerts(): Promise<AlertsResponse> {
   const res = await fetch(`${API_BASE}/api/alerts`, { method: 'DELETE' })
   if (!res.ok) throw new Error('無法清除警示紀錄')
+  return res.json()
+}
+
+export async function fetchGeminiConfig(): Promise<GeminiConfigStatus> {
+  const res = await fetch(`${API_BASE}/api/ai/config`)
+  if (!res.ok) throw new Error('無法讀取 Gemini 設定')
+  return res.json()
+}
+
+export async function saveGeminiConfig(payload: {
+  apiKey?: string
+  model?: string
+  useSearch?: boolean
+  clearKey?: boolean
+}): Promise<GeminiConfigStatus> {
+  const res = await fetch(`${API_BASE}/api/ai/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error('無法儲存 Gemini 設定')
+  return res.json()
+}
+
+export async function requestGeminiAnalysis(payload: {
+  symbol: string
+  name: string
+  code: string
+  quote: StockQuote
+  quantVerdict: Record<string, unknown>
+  keyLevels?: StockHistory['keyLevels']
+  quantMeta?: StockHistory['quantMeta']
+  chips?: StockChips | null
+  events?: StockHistory['events']
+  force?: boolean
+}): Promise<GeminiAnalysisResult> {
+  const res = await fetch(`${API_BASE}/api/ai/analyze`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.detail || 'Gemini 深度分析失敗，請稍後再試')
+  }
   return res.json()
 }

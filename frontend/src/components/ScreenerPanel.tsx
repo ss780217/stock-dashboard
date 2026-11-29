@@ -51,6 +51,19 @@ const QUANT_COMBO_TABS: {
   guide: TooltipGuide
 }[] = [
   {
+    key: 'ai_bull',
+    label: '✦ AI 綜合強多',
+    winBadge: '5日勝率 68.0%',
+    desc: 'EXP-008 實證校準總分 ≥ +4 分（整合 v1.0 多方訊號、融資洗淨、KD 超賣、大盤廣度與風口族群）',
+    icon: Sparkles,
+    guide: {
+      title: '✦ AI 綜合強多（EXP-008 實證 ≥+4分，5日淨勝率 68.0% / 淨均報 +4.72%）',
+      formula: '與個股頁「AI 終極總合結論」完全同源：v1.0多方(+3) + 融資急減/連3減(+1) + KD<25(+1) + 大盤廣度健康(+1) + 風口族群(+1)，扣除負向因子後總分 ≥ +4。',
+      meaning: '18,692 筆 1 年期全市場實測：樣本內 67.5% → 樣本外 68.9%（n=175），多因子共振且嚴格單調遞增。',
+      usage: '一鍵篩出全市場「AI 終極總合結論」達強烈偏多等級的標的，點擊可直達看盤頁再跑 Gemini 深度總結。',
+    },
+  },
+  {
     key: 'margin_triple_buy',
     label: '三維極致抄底',
     winBadge: '5日勝率 73.3%',
@@ -100,6 +113,19 @@ const BEARISH_COMBO_TABS: {
   guide: TooltipGuide
 }[] = [
   {
+    key: 'ai_bear',
+    label: '✦ AI 綜合警戒',
+    dropBadge: '5日跌率 66.4%',
+    desc: 'EXP-008 實證校準總分 ≤ -3 分（整合 v1.0 避雷訊號、弱盤逆漲、高融資擁擠、廣度極端與弱勢族群）',
+    icon: AlertTriangle,
+    guide: {
+      title: '✦ AI 綜合警戒（EXP-008 實證 ≤-3分，5日跌率 66.4% / 均 -3.94%）',
+      formula: '與個股頁「AI 終極總合結論」完全同源：v1.0反比避雷(-3) + 弱盤逆漲3日(-2) + 廣度過弱/過熱(-1) + 高融資/過熱(-1) + 弱勢族群(-1)，總分 ≤ -3。',
+      meaning: '18,692 筆 1 年期實測：5 日淨勝率僅 30.3%（樣本外 30.8%，n=492），下跌機率高達 66.4%。',
+      usage: '全市場高風險地雷雷達，用來檢查手中持股是否亮紅燈、或避免追高套牢。',
+    },
+  },
+  {
     key: 'high_margin_surge',
     label: '高融資急漲避雷',
     dropBadge: '5日跌率 63.2%',
@@ -140,7 +166,7 @@ const BEARISH_COMBO_TABS: {
   },
 ]
 
-const BEARISH_STRATEGY_SET = new Set<ScreenerStrategy>(['high_margin_surge', 'bear_mkt_up3', 'div_overbought'])
+const BEARISH_STRATEGY_SET = new Set<ScreenerStrategy>(['ai_bear', 'high_margin_surge', 'bear_mkt_up3', 'div_overbought'])
 
 export function ScreenerPanel({
   colorMode,
@@ -151,7 +177,7 @@ export function ScreenerPanel({
   const colors = getTrendColors(colorMode)
   const existingSet = useMemo(() => new Set(existingSymbols.map((s) => s.toUpperCase())), [existingSymbols])
 
-  const [strategy, setStrategy] = useState<ScreenerStrategy>('margin_flush_oversold')
+  const [strategy, setStrategy] = useState<ScreenerStrategy>('ai_bull')
   const [minVolume, setMinVolume] = useState<number>(1000)
   const [excludeEtf, setExcludeEtf] = useState<boolean>(true)
   const [onlyUp, setOnlyUp] = useState<boolean>(false)
@@ -228,6 +254,8 @@ export function ScreenerPanel({
 
   const getPrimarySortVal = useCallback(
     (item: ScreenerItem) => {
+      if (strategy === 'ai_bull') return (item.aiScore ?? 0) * 1000 + item.total5d
+      if (strategy === 'ai_bear') return -(item.aiScore ?? 0) * 1000 + (item.marginUtilPct ?? 0)
       if (strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold') return -(item.marginChgPct ?? 0)
       if (strategy === 'margin_inst_buy') return (item.marginDownStreak ?? 0) * 100 - (item.kVal ?? 99)
       if (strategy === 'high_margin_surge') return item.marginUtilPct ?? -Infinity
@@ -289,7 +317,15 @@ export function ScreenerPanel({
   const investorLabel = '三大法人'
 
   const primaryColMeta: { label: string; guide: TooltipGuide } =
-    strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
+    strategy === 'ai_bull' || strategy === 'ai_bear'
+      ? {
+          label: 'AI 評分 / 因子',
+          guide: {
+            title: 'EXP-008 AI 綜合評分與觸發因子',
+            text: '上方為與個股頁完全同源的量化實證評分（≥+4 強烈偏多 / ≤-3 高檔警戒）；下方列出最核心的加減分實證因子。',
+          },
+        }
+      : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
       ? {
           label: '融資急減 / KD-K',
           guide: {
@@ -971,6 +1007,21 @@ export function ScreenerPanel({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-semibold text-slate-100">{item.name}</span>
                           <span className="text-[11px] font-mono text-slate-400">{item.code}</span>
+                          {item.aiScore !== undefined && Math.abs(item.aiScore) >= 2 && strategy !== 'ai_bull' && strategy !== 'ai_bear' && (
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                                item.aiScore >= 4
+                                  ? 'bg-[#f6465d]/20 text-rose-200 border-[#f6465d]/45'
+                                  : item.aiScore >= 2
+                                    ? 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+                                    : item.aiScore <= -3
+                                      ? 'bg-[#0ecb81]/20 text-emerald-200 border-[#0ecb81]/45'
+                                      : 'bg-slate-700/60 text-slate-300 border-slate-600/50'
+                              }`}
+                            >
+                              AI {item.aiScore > 0 ? `+${item.aiScore}` : item.aiScore}
+                            </span>
+                          )}
                           {item.sector && (
                             <span
                               className={`text-[10px] px-1.5 py-0.5 rounded border ${
@@ -1061,7 +1112,24 @@ export function ScreenerPanel({
 
                       {/* Dynamic Primary Metric Column */}
                       <td className="py-2 px-2 text-right">
-                        {strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold' ? (
+                        {strategy === 'ai_bull' || strategy === 'ai_bear' ? (
+                          <div>
+                            <div
+                              className={`font-bold font-mono ${
+                                (item.aiScore ?? 0) >= 4
+                                  ? 'text-rose-300'
+                                  : (item.aiScore ?? 0) <= -3
+                                    ? 'text-emerald-300'
+                                    : 'text-amber-300'
+                              }`}
+                            >
+                              {(item.aiScore ?? 0) > 0 ? `+${item.aiScore}` : item.aiScore}分 · {item.aiBadge}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate max-w-[170px] ml-auto">
+                              {(item.aiFactors ?? []).slice(0, 2).join(' · ') || '--'}
+                            </div>
+                          </div>
+                        ) : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold' ? (
                           <div>
                             <div className="font-semibold text-amber-300">
                               資 {formatSignedInt(item.marginChg ?? 0)} ({formatSigned(item.marginChgPct ?? 0, '%', 1)})
