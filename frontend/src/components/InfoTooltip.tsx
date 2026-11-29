@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 export interface TooltipGuide {
   title: string
   verdict?: string
+  scoreBreakdown?: { label: string; delta: number }[]
+  scoreTotal?: number
   formula?: string
   meaning?: string
   usage?: string
@@ -103,6 +105,39 @@ export function InfoTooltip({
           <span>{guide.verdict}</span>
         </div>
       )}
+      {guide.scoreBreakdown && guide.scoreBreakdown.length > 0 && (
+        <div className="mb-2 rounded-md bg-[#131926] border border-[#263046] px-2.5 py-2 space-y-1">
+          <div className="text-[10px] font-semibold text-slate-400 mb-1">增減分細項（EXP-008 實證權重）</div>
+          {guide.scoreBreakdown.map((row, idx) => (
+            <div key={idx} className="flex items-start justify-between gap-2 text-[11px] leading-snug">
+              <span className="text-slate-200">{row.label}</span>
+              <span
+                className={`font-mono font-bold shrink-0 tabular-nums ${
+                  row.delta > 0 ? 'text-[#f6465d]' : row.delta < 0 ? 'text-[#0ecb81]' : 'text-slate-400'
+                }`}
+              >
+                {row.delta > 0 ? `+${row.delta}` : row.delta}
+              </span>
+            </div>
+          ))}
+          {guide.scoreTotal !== undefined && (
+            <div className="pt-1 mt-1 border-t border-[#263046] flex items-center justify-between text-[11px] font-bold">
+              <span className="text-amber-300">總分合計</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  guide.scoreTotal >= 4
+                    ? 'text-[#f6465d]'
+                    : guide.scoreTotal <= -3
+                      ? 'text-[#0ecb81]'
+                      : 'text-amber-200'
+                }`}
+              >
+                {guide.scoreTotal > 0 ? `+${guide.scoreTotal}` : guide.scoreTotal} 分
+              </span>
+            </div>
+          )}
+        </div>
+      )}
       {guide.text && <p className="text-slate-300">{guide.text}</p>}
       {guide.formula && (
         <div className="mb-1.5">
@@ -113,7 +148,19 @@ export function InfoTooltip({
       {guide.meaning && (
         <div className="mb-1.5">
           <span className="text-amber-300 font-semibold">怎麼看：</span>
-          <span className="text-slate-200">{guide.meaning}</span>
+          {guide.meaning.includes('\n') ? (
+            <ul className="mt-1 space-y-0.5 pl-3.5 list-disc marker:text-amber-400/70 text-slate-200">
+              {guide.meaning
+                .split('\n')
+                .map((line) => line.trim())
+                .filter(Boolean)
+                .map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+            </ul>
+          ) : (
+            <span className="text-slate-200">{guide.meaning}</span>
+          )}
         </div>
       )}
       {guide.usage && (

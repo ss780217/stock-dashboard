@@ -168,6 +168,32 @@ const BEARISH_COMBO_TABS: {
 
 const BEARISH_STRATEGY_SET = new Set<ScreenerStrategy>(['ai_bear', 'high_margin_surge', 'bear_mkt_up3', 'div_overbought'])
 
+function buildAiScoreGuide(item: ScreenerItem): TooltipGuide {
+  const score = item.aiScore ?? 0
+  const badge = item.aiBadge ?? '中性觀望'
+  const scoreStr = score > 0 ? `+${score}` : `${score}`
+
+  const breakdown = (item.aiFactors ?? []).map((raw) => {
+    const m = raw.match(/^([+-]?\d+)\s+(.*)$/)
+    if (m) return { delta: Number(m[1]), label: m[2] }
+    return { delta: 0, label: raw }
+  })
+
+  let histRef = 'EXP-008 實測 5日淨勝 47.3% · 均 +0.56%（中性觀望）'
+  if (score >= 4) histRef = 'EXP-008 實測 5日淨勝 68.0% · 均 +4.72%（樣本外 68.9%）'
+  else if (score >= 2) histRef = 'EXP-008 實測 5日淨勝 52.6% · 均 +1.83%（樣本外 55.3%）'
+  else if (score <= -3) histRef = 'EXP-008 實測 5日跌率 66.4% · 均 -3.94%（高檔/空方警戒）'
+  else if (score <= -1) histRef = 'EXP-008 實測 5日淨勝 37.3% · 均 -1.70%（偏弱保守）'
+
+  return {
+    title: `${item.name} (${item.code}) AI 評分：${scoreStr} 分（${badge}）`,
+    verdict: histRef,
+    scoreBreakdown: breakdown.length > 0 ? breakdown : [{ delta: 0, label: '目前無顯著加減分因子觸發' }],
+    scoreTotal: score,
+    meaning: '評級分層：≥+4 強烈偏多｜+2~+3 偏多觀察｜0~+1 中性｜-2~-1 偏弱｜≤-3 高檔警戒。',
+  }
+}
+
 export function ScreenerPanel({
   colorMode,
   existingSymbols,
@@ -319,10 +345,10 @@ export function ScreenerPanel({
   const primaryColMeta: { label: string; guide: TooltipGuide } =
     strategy === 'ai_bull' || strategy === 'ai_bear'
       ? {
-          label: 'AI 評分 / 因子',
+          label: 'AI 評分',
           guide: {
-            title: 'EXP-008 AI 綜合評分與觸發因子',
-            text: '上方為與個股頁完全同源的量化實證評分（≥+4 強烈偏多 / ≤-3 高檔警戒）；下方列出最核心的加減分實證因子。',
+            title: 'EXP-008 AI 綜合評分（Hover 看明細）',
+            text: '與個股頁完全同源的量化實證評分（≥+4 強烈偏多 / ≤-3 高檔警戒）；滑鼠移至分數上可展開完整加減分細項。',
           },
         }
       : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold'
@@ -1008,19 +1034,21 @@ export function ScreenerPanel({
                           <span className="font-semibold text-slate-100">{item.name}</span>
                           <span className="text-[11px] font-mono text-slate-400">{item.code}</span>
                           {item.aiScore !== undefined && Math.abs(item.aiScore) >= 2 && strategy !== 'ai_bull' && strategy !== 'ai_bear' && (
-                            <span
-                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
-                                item.aiScore >= 4
-                                  ? 'bg-[#f6465d]/20 text-rose-200 border-[#f6465d]/45'
-                                  : item.aiScore >= 2
-                                    ? 'bg-amber-500/15 text-amber-200 border-amber-500/35'
-                                    : item.aiScore <= -3
-                                      ? 'bg-[#0ecb81]/20 text-emerald-200 border-[#0ecb81]/45'
-                                      : 'bg-slate-700/60 text-slate-300 border-slate-600/50'
-                              }`}
-                            >
-                              AI {item.aiScore > 0 ? `+${item.aiScore}` : item.aiScore}
-                            </span>
+                            <InfoTooltip guide={buildAiScoreGuide(item)}>
+                              <span
+                                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border cursor-help ${
+                                  item.aiScore >= 4
+                                    ? 'bg-[#f6465d]/20 text-rose-200 border-[#f6465d]/45'
+                                    : item.aiScore >= 2
+                                      ? 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+                                      : item.aiScore <= -3
+                                        ? 'bg-[#0ecb81]/20 text-emerald-200 border-[#0ecb81]/45'
+                                        : 'bg-slate-700/60 text-slate-300 border-slate-600/50'
+                                }`}
+                              >
+                                AI {item.aiScore > 0 ? `+${item.aiScore}` : item.aiScore}
+                              </span>
+                            </InfoTooltip>
                           )}
                           {item.sector && (
                             <span
@@ -1113,22 +1141,19 @@ export function ScreenerPanel({
                       {/* Dynamic Primary Metric Column */}
                       <td className="py-2 px-2 text-right">
                         {strategy === 'ai_bull' || strategy === 'ai_bear' ? (
-                          <div>
+                          <InfoTooltip guide={buildAiScoreGuide(item)} as="div" className="inline-block text-right cursor-help">
                             <div
-                              className={`font-bold font-mono ${
+                              className={`font-bold font-mono underline decoration-dotted underline-offset-2 ${
                                 (item.aiScore ?? 0) >= 4
-                                  ? 'text-rose-300'
+                                  ? 'text-rose-300 decoration-rose-400/50'
                                   : (item.aiScore ?? 0) <= -3
-                                    ? 'text-emerald-300'
-                                    : 'text-amber-300'
+                                    ? 'text-emerald-300 decoration-emerald-400/50'
+                                    : 'text-amber-300 decoration-amber-400/50'
                               }`}
                             >
                               {(item.aiScore ?? 0) > 0 ? `+${item.aiScore}` : item.aiScore}分 · {item.aiBadge}
                             </div>
-                            <div className="text-[10px] text-slate-400 truncate max-w-[170px] ml-auto">
-                              {(item.aiFactors ?? []).slice(0, 2).join(' · ') || '--'}
-                            </div>
-                          </div>
+                          </InfoTooltip>
                         ) : strategy === 'margin_triple_buy' || strategy === 'margin_flush_oversold' ? (
                           <div>
                             <div className="font-semibold text-amber-300">

@@ -2511,38 +2511,67 @@ def _load_screener_universe(force_refresh: bool = False, as_of: str | None = Non
 
         if has_bull:
             ai_score += 3
-            ai_factors.append("+3 v1.0多方訊號")
+            bull_names: list[str] = []
+            if it["isMarginTripleBuy"]:
+                bull_names.append("三維極致抄底")
+            if it["isMarginInstBuy"]:
+                bull_names.append("資減法人低接")
+            if it["isMarginFlushOversold"]:
+                bull_names.append("融資斷頭超賣")
+            ai_factors.append(f"+3 v1.0多方({'、'.join(bull_names)})")
         if is_mg_flush or mg_down3:
             ai_score += 1
-            ai_factors.append("+1 融資急減" if is_mg_flush else "+1 融資連3減")
+            if is_mg_flush:
+                ai_factors.append(f"+1 融資急減({it.get('marginChgPct', 0):.1f}%)")
+            else:
+                ai_factors.append(f"+1 融資連{it.get('marginDownStreak', 3)}日減")
         if is_kd_ov:
             ai_score += 1
             ai_factors.append(f"+1 KD超賣(K{k_val:.0f})")
         if market_above_ma20 is True and (market_breadth_pct is None or (45.0 <= market_breadth_pct <= 75.0)):
             ai_score += 1
-            ai_factors.append("+1 大盤廣度健康")
+            ai_factors.append(
+                f"+1 大盤廣度健康({market_breadth_pct:.0f}%)"
+                if market_breadth_pct is not None
+                else "+1 大盤站上月線"
+            )
         if is_hot and not is_kd_ob:
             ai_score += 1
-            ai_factors.append(f"+1 風口({sec})")
+            ai_factors.append(f"+1 風口族群({sec})")
 
         if has_bear:
             ai_score -= 3
-            ai_factors.append("-3 v1.0避雷訊號")
+            bear_names: list[str] = []
+            if it["isHighMarginSurge"]:
+                bear_names.append("高融資急漲避雷")
+            if it["isBearMktUp3"]:
+                bear_names.append("弱勢盤連漲誘多")
+            if it["isDivOverbought"]:
+                bear_names.append("高檔量價背離")
+            ai_factors.append(f"-3 v1.0避雷({'、'.join(bear_names)})")
         if market_breadth_pct is not None and market_breadth_pct < 40.0 and is_up3:
             ai_score -= 2
-            ai_factors.append("-2 弱盤逆漲3日")
+            ai_factors.append(f"-2 弱盤逆漲{it.get('upStreak', 3)}日")
         if market_breadth_pct is not None and (market_breadth_pct < 40.0 or market_breadth_pct > 75.0):
             ai_score -= 1
-            ai_factors.append("-1 廣度偏弱" if market_breadth_pct < 40.0 else "-1 廣度過熱")
+            ai_factors.append(
+                f"-1 市場廣度偏弱({market_breadth_pct:.0f}%)"
+                if market_breadth_pct < 40.0
+                else f"-1 市場廣度過熱({market_breadth_pct:.0f}%)"
+            )
         elif market_above_ma20 is False and market_breadth_pct is None:
             ai_score -= 1
-            ai_factors.append("-1 大盤破月線")
+            ai_factors.append("-1 大盤跌破月線")
         if is_high_mg_util or (is_kd_ob and is_surge5d):
             ai_score -= 1
-            ai_factors.append("-1 高融資使用率" if is_high_mg_util else "-1 高檔急漲過熱")
+            ai_factors.append(
+                f"-1 高融資使用率({it.get('marginUtilPct', 0):.0f}%)"
+                if is_high_mg_util
+                else f"-1 高檔急漲過熱(5日+{it.get('return5d', 0):.1f}%)"
+            )
         if is_weak:
             ai_score -= 1
-            ai_factors.append(f"-1 弱勢({sec})")
+            ai_factors.append(f"-1 弱勢族群({sec})")
 
         if ai_score >= 4:
             ai_badge = "強烈偏多"
@@ -3704,8 +3733,11 @@ async def update_ai_config(payload: GeminiConfigPayload):
     }
 
 
-def _build_gemini_prompt(p: GeminiAnalyzePayload) -> str:
-    now_str = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M (台北時間)")
+def _build_gemini_prompt(p: GeminiAnalyzePayload, use_search: bool = True) -> str:
+    now_dt = datetime.now(TW_TZ)
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M (台北時間)")
+    today_str = now_dt.strftime("%Y-%m-%d")
+    cutoff_str = (now_dt - timedelta(days=45)).strftime("%Y-%m-%d")
     q = p.quote or {}
     kl = p.keyLevels or {}
     qm = p.quantMeta or {}
@@ -3725,18 +3757,29 @@ def _build_gemini_prompt(p: GeminiAnalyzePayload) -> str:
         else "無顯著觸發因子"
     )
 
+    recent_events = sorted(
+        [e for e in (p.events or []) if str(e.get("date", "")) >= cutoff_str],
+        key=lambda e: str(e.get("date", "")),
+        reverse=True,
+    )[:4]
     events_str = (
         "、".join(
             f"{e.get('date', '')} {e.get('label', '')}({e.get('detail', '')})"
-            for e in (p.events or [])[:5]
+            for e in recent_events
         )
-        if p.events
-        else "近期無標記事件"
+        if recent_events
+        else "近 45 日系統無額外標記（請以 Google 搜尋最新公告為準）"
     )
 
-    return f"""你是一位資深台股機構級量化與基本面分析師。請根據以下即時數據（並結合最新公開新聞與產業動態），為投資人撰寫精簡、具體、可直接輔助決策的繁體中文深度分析報告。
+    search_instruction = (
+        f"請務必先使用 Google 搜尋工具查詢「{p.name} ({p.code})」截至 {today_str} 最近 30 天內的最新月營收公告（請確認為最新已公布月份，切勿引用過期舊月份營收）、法說會或重大產業新聞，再結合下方即時量化數據撰寫分析。"
+        if use_search
+        else "請根據以下即時量化數據撰寫精簡、具體、可直接輔助決策的繁體中文深度分析報告。"
+    )
 
-【分析時間】{now_str}
+    return f"""你是一位資深台股機構級量化與基本面分析師。{search_instruction}
+
+【分析時間】{now_str}（今天是 {today_str}）
 【標的】{p.name} ({p.code} / {p.symbol})｜交易所：{q.get('exchange', '台股')}｜所屬族群：{qm.get('sector') or '未分類'}（{'🔥近5日前3強勢風口族群' if qm.get('isHotSector') else ('🧊弱勢族群' if qm.get('isWeakSector') else '一般族群')}）
 
 【即時行情】
@@ -3772,7 +3815,7 @@ def _build_gemini_prompt(p: GeminiAnalyzePayload) -> str:
 （2~3 點條列：指出「技術面 vs 籌碼面 vs 族群風口」是共振還是背離，以及背後主力意圖）
 
 ### 3. 最新消息與關鍵催化劑
-（2 點條列：結合最新市場新聞、營收、法說會或產業趨勢；若無重大新消息請誠實說明以技術籌碼主導）
+（2~3 點條列：請優先引用截至 {today_str} 最近 30 天內搜尋到的最新月營收（註明月份與年增率）、近期法說會、財報或產業題材新聞並標註日期；切勿引用超過兩個月前的過期營收）
 
 ### 4. 關鍵價位與風險控管
 （給出具體的觀察支撐位、壓力位，以及會推翻上述觀點的失效/停損條件）"""
@@ -3785,12 +3828,16 @@ async def _call_gemini_rest(
     use_search: bool,
 ) -> tuple[str, list[dict[str, str]], bool]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0.35,
+        "maxOutputTokens": 4096,
+    }
+    if "2.5" in model:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
+
     body: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.35,
-            "maxOutputTokens": 1400,
-        },
+        "generationConfig": gen_cfg,
     }
     if use_search:
         body["tools"] = [{"google_search": {}}]
@@ -3862,7 +3909,7 @@ async def analyze_with_gemini(payload: GeminiAnalyzePayload):
         if cached is not None:
             return {**cached, "cached": True}
 
-    prompt = _build_gemini_prompt(payload)
+    prompt = _build_gemini_prompt(payload, use_search=use_search)
     text, sources, grounded = await _call_gemini_rest(api_key, model, prompt, use_search)
 
     result = {

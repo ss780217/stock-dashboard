@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ColorType,
   CrosshairMode,
@@ -6,7 +6,7 @@ import {
   TickMarkType,
   createChart,
   type IChartApi,
-  type SeriesMarker,
+  type ISeriesApi,
   type Time,
 } from 'lightweight-charts'
 import { Calendar, Loader2 } from 'lucide-react'
@@ -74,6 +74,229 @@ function formatDailyCrosshair(time: Time): string {
   return String(time)
 }
 
+interface ChartSignalBadge {
+  time: string
+  kind: 'breakout' | 'breakdown' | 'oversold' | 'divergence'
+  short: string
+  detail: string
+  position: 'aboveBar' | 'belowBar'
+  color: string
+  shape: 'arrowUp' | 'arrowDown'
+}
+
+interface SupportResistanceLevels {
+  resistance20: number | null
+  support20: number | null
+  volKeyPrice: number | null
+  volKeyLabel: string | null
+  volKeyColor: string | null
+  volKeyDate: string | null
+}
+
+function computeChartOverlays(history: StockHistory | null): {
+  sr: SupportResistanceLevels
+  signals: ChartSignalBadge[]
+  signalMap: Map<string, ChartSignalBadge[]>
+} {
+  const emptySr: SupportResistanceLevels = {
+    resistance20: null,
+    support20: null,
+    volKeyPrice: null,
+    volKeyLabel: null,
+    volKeyColor: null,
+    volKeyDate: null,
+  }
+  const signalMap = new Map<string, ChartSignalBadge[]>()
+  if (!history || history.isIntraday || history.candles.length < 20) {
+    return { sr: emptySr, signals: [], signalMap }
+  }
+
+  const candles = history.candles
+  const n = candles.length
+  const volByTime = new Map(history.volumes.map((v) => [String(v.time), v.value]))
+  const ma20ByTime = new Map(history.ma20.map((p) => [String(p.time), p.value]))
+  const kByTime = new Map((history.kdK ?? []).map((p) => [String(p.time), p.value]))
+  const dByTime = new Map((history.kdD ?? []).map((p) => [String(p.time), p.value]))
+
+  // 1. Support / Resistance (20D high/low + 60D highest-volume key bar defense line)
+  const tail20 = candles.slice(-20)
+  const resistance20 = Math.max(...tail20.map((c) => c.high))
+  const support20 = Math.min(...tail20.map((c) => c.low))
+
+  const tail60 = candles.slice(-Math.min(60, n))
+  const vols60 = tail60.map((c) => volByTime.get(String(c.time)) ?? 0)
+  const avgVol60 = vols60.reduce((s, v) => s + v, 0) / Math.max(1, vols60.length)
+  let maxIdx = -1
+  let maxVol = 0
+  for (let i = 0; i < tail60.length; i++) {
+    if (vols60[i] > maxVol) {
+      maxVol = vols60[i]
+      maxIdx = i
+    }
+  }
+
+  let volKeyPrice: number | null = null
+  let volKeyLabel: string | null = null
+  let volKeyColor: string | null = null
+  let volKeyDate: string | null = null
+  if (maxIdx >= 0 && avgVol60 > 0 && maxVol >= avgVol60 * 1.6) {
+    const kc = tail60[maxIdx]
+    const isBullBar = kc.close >= kc.open
+    const candidatePrice = isBullBar ? kc.low : kc.high
+    const distinctFromRes = Math.abs(candidatePrice - resistance20) / Math.max(1e-6, resistance20) > 0.012
+    const distinctFromSup = Math.abs(candidatePrice - support20) / Math.max(1e-6, support20) > 0.012
+    if (distinctFromRes && distinctFromSup) {
+      volKeyPrice = candidatePrice
+      volKeyLabel = isBullBar ? '爆量撐' : '爆量壓'
+      volKeyColor = isBullBar ? 'rgba(245, 158, 11, 0.8)' : 'rgba(168, 85, 247, 0.8)'
+      volKeyDate = String(kc.time)
+    }
+  }
+
+  // 2. Compute OBV & OBV MA10 for v1.0-verified high-level volume-price divergence
+  const obv: number[] = new Array(n).fill(0)
+  for (let i = 1; i < n; i++) {
+    const v = volByTime.get(String(candles[i].time)) ?? 0
+    if (candles[i].close > candles[i - 1].close) obv[i] = obv[i - 1] + v
+    else if (candles[i].close < candles[i - 1].close) obv[i] = obv[i - 1] - v
+    else obv[i] = obv[i - 1]
+  }
+
+  // 3. Turning signals with 4-bar cooldown per kind to avoid visual clutter
+  const signals: ChartSignalBadge[] = []
+  const lastFired: Record<ChartSignalBadge['kind'], number> = {
+    breakout: -99,
+    breakdown: -99,
+    oversold: -99,
+    divergence: -99,
+  }
+
+  for (let i = 20; i < n; i++) {
+    const c = candles[i]
+    const prev = candles[i - 1]
+    const t = String(c.time)
+    const prevT = String(prev.time)
+    const curVol = volByTime.get(t) ?? 0
+
+    let sumVol5 = 0
+    for (let j = i - 5; j < i; j++) {
+      sumVol5 += volByTime.get(String(candles[j].time)) ?? 0
+    }
+    const avgVol5 = sumVol5 / 5
+    const volRatio = avgVol5 > 0 ? curVol / avgVol5 : 0
+
+    let prevHigh20 = -Infinity
+    let prevLow20 = Infinity
+    for (let j = i - 20; j < i; j++) {
+      if (candles[j].high > prevHigh20) prevHigh20 = candles[j].high
+      if (candles[j].low < prevLow20) prevLow20 = candles[j].low
+    }
+
+    const curMa20 = ma20ByTime.get(t)
+    const prevMa20 = ma20ByTime.get(prevT)
+    const pctChg = prev.close > 0 ? ((c.close - prev.close) / prev.close) * 100 : 0
+
+    const pushSig = (sig: ChartSignalBadge) => {
+      signals.push(sig)
+      const list = signalMap.get(sig.time) ?? []
+      list.push(sig)
+      signalMap.set(sig.time, list)
+      lastFired[sig.kind] = i
+    }
+
+    // 突: Volume breakout above 20D high
+    if (
+      i - lastFired.breakout >= 4 &&
+      c.close > prevHigh20 &&
+      c.close > c.open &&
+      volRatio >= 1.5
+    ) {
+      pushSig({
+        time: t,
+        kind: 'breakout',
+        short: '突',
+        detail: `▲突破 帶量突破20日高 (${volRatio.toFixed(1)}x)`,
+        position: 'belowBar',
+        color: '#f6465d',
+        shape: 'arrowUp',
+      })
+    }
+
+    // 破: Volume breakdown below 20D low OR sharp break below MA20
+    const brokeLow20 = c.close < prevLow20 && c.close < c.open && volRatio >= 1.3
+    const brokeMa20 =
+      curMa20 !== undefined &&
+      prevMa20 !== undefined &&
+      prev.close >= prevMa20 &&
+      c.close < curMa20 &&
+      pctChg <= -2.5 &&
+      volRatio >= 1.3
+    if (i - lastFired.breakdown >= 4 && (brokeLow20 || brokeMa20)) {
+      pushSig({
+        time: t,
+        kind: 'breakdown',
+        short: '破',
+        detail: brokeLow20
+          ? `▼跌破 帶量跌破20日低 (${volRatio.toFixed(1)}x)`
+          : `▼跌破 帶量長黑跌破月線 (${pctChg.toFixed(1)}%)`,
+        position: 'aboveBar',
+        color: '#0ecb81',
+        shape: 'arrowDown',
+      })
+    }
+
+    // 超: KD oversold golden cross (prevK < 25 & cross up)
+    const curK = kByTime.get(t)
+    const curD = dByTime.get(t)
+    const prevK = kByTime.get(prevT)
+    const prevD = dByTime.get(prevT)
+    if (
+      i - lastFired.oversold >= 5 &&
+      curK !== undefined &&
+      curD !== undefined &&
+      prevK !== undefined &&
+      prevD !== undefined &&
+      prevK < 25 &&
+      prevK <= prevD &&
+      curK > curD
+    ) {
+      pushSig({
+        time: t,
+        kind: 'oversold',
+        short: '超',
+        detail: `▲超賣 KD低檔黃金交叉 (K${curK.toFixed(0)})`,
+        position: 'belowBar',
+        color: '#f59e0b',
+        shape: 'arrowUp',
+      })
+    }
+
+    // 背: v1.0-verified high-level divergence (K > 80 & OBV < OBV_MA10)
+    if (i >= 29 && i - lastFired.divergence >= 5 && curK !== undefined && curK > 80) {
+      let obvSum10 = 0
+      for (let j = i - 9; j <= i; j++) obvSum10 += obv[j]
+      const obvMa10 = obvSum10 / 10
+      if (obv[i] < obvMa10) {
+        pushSig({
+          time: t,
+          kind: 'divergence',
+          short: '背',
+          detail: `▼背離 高檔量價背離 (K${curK.toFixed(0)}/OBV轉弱)`,
+          position: 'aboveBar',
+          color: '#c084fc',
+          shape: 'arrowDown',
+        })
+      }
+    }
+  }
+
+  return {
+    sr: { resistance20, support20, volKeyPrice, volKeyLabel, volKeyColor, volKeyDate },
+    signals,
+    signalMap,
+  }
+}
+
 export function StockChart({
   quote,
   history,
@@ -97,6 +320,8 @@ export function StockChart({
   const [showMA20, setShowMA20] = useState(true)
   const [showMA60, setShowMA60] = useState(true)
   const [showBoll, setShowBoll] = useState(false)
+  const [showSR, setShowSR] = useState(true)
+  const [showSignals, setShowSignals] = useState(true)
   const [subIndicator, setSubIndicator] = useState<SubIndicator>('vol')
 
   const [hoverInfo, setHoverInfo] = useState<{
@@ -108,7 +333,10 @@ export function StockChart({
     volume?: number
     vwap?: number
     events?: ChartEvent[]
+    signals?: ChartSignalBadge[]
   } | null>(null)
+
+  const overlays = useMemo(() => computeChartOverlays(history), [history])
 
   const colors = getTrendColors(colorMode)
   const isIntraday = Boolean(history?.isIntraday && history.range === '1d')
@@ -222,6 +450,7 @@ export function StockChart({
     }
 
     const baselinePrice = history.previousClose ?? quote?.previousClose ?? history.candles[0]?.open ?? null
+    let candleSeries: ISeriesApi<'Candlestick'> | null = null
 
     if (intraday && baselinePrice !== null) {
       const s = mainChart.addBaselineSeries({
@@ -255,42 +484,45 @@ export function StockChart({
         wickUpColor: colors.upHex,
         wickDownColor: colors.downHex,
       })
+      candleSeries = s
       s.setData([
         ...history.candles.map((c) => ({ ...c, time: c.time as Time })),
         ...whitespaceTail,
       ])
-      if (history.events && history.events.length > 0) {
-        const markers: SeriesMarker<Time>[] = history.events
-          .filter((ev) => ev.time && candleMap.has(ev.time))
-          .map((ev) => {
-            if (ev.type === 'dividend') {
-              return {
-                time: ev.time as Time,
-                position: 'aboveBar',
-                color: '#c084fc',
-                shape: 'arrowDown',
-                text: ev.short,
-              }
-            }
-            if (ev.type === 'conference' || ev.type === 'earnings') {
-              return {
-                time: ev.time as Time,
-                position: 'aboveBar',
-                color: '#f59e0b',
-                shape: 'square',
-                text: ev.short,
-              }
-            }
-            return {
-              time: ev.time as Time,
-              position: 'belowBar',
-              color: '#38bdf8',
-              shape: 'circle',
-              text: ev.short,
-            }
+
+      // Horizontal Support / Resistance Price Lines (axis label only on right; title rendered on left edge so latest candles stay unobstructed)
+      if (showSR) {
+        const { resistance20, support20, volKeyPrice, volKeyLabel, volKeyColor } = overlays.sr
+        if (resistance20 !== null) {
+          s.createPriceLine({
+            price: resistance20,
+            color: 'rgba(246, 70, 93, 0.72)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: '',
           })
-        markers.sort((a, b) => String(a.time).localeCompare(String(b.time)))
-        s.setMarkers(markers)
+        }
+        if (support20 !== null) {
+          s.createPriceLine({
+            price: support20,
+            color: 'rgba(14, 203, 129, 0.72)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: '',
+          })
+        }
+        if (volKeyPrice !== null && volKeyLabel && volKeyColor) {
+          s.createPriceLine({
+            price: volKeyPrice,
+            color: volKeyColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: '',
+          })
+        }
       }
     }
 
@@ -482,14 +714,17 @@ export function StockChart({
     const updateMonthLines = () => {
       const container = monthLinesRef.current
       if (!container) return
-      if (intraday || monthStartTimes.length === 0) {
+      if (intraday) {
         container.innerHTML = ''
         return
       }
       const priceScaleW = mainChart.priceScale('right').width() || 56
       const maxX = Math.max(0, mainEl.clientWidth - priceScaleW)
+      const mainH = mainEl.clientHeight || 280
       const ts = mainChart.timeScale()
       const frag = document.createDocumentFragment()
+
+      // 1. Month-start vertical divider lines
       for (const t of monthStartTimes) {
         const x = ts.timeToCoordinate(t)
         if (x === null || x < 2 || x > maxX) continue
@@ -499,9 +734,179 @@ export function StockChart({
         line.style.bottom = '26px'
         line.style.left = `${Math.round(x)}px`
         line.style.width = '1px'
-        line.style.backgroundColor = 'rgba(148, 163, 184, 0.18)'
+        line.style.backgroundColor = 'rgba(148, 163, 184, 0.16)'
         frag.appendChild(line)
       }
+
+      // 1b. Left-edge subtle labels for horizontal S/R lines (keeps latest candles on right 100% clear)
+      if (showSR && candleSeries) {
+        const srItems: { price: number; label: string; color: string }[] = []
+        if (overlays.sr.resistance20 !== null) {
+          srItems.push({ price: overlays.sr.resistance20, label: '20日壓', color: '#fda4af' })
+        }
+        if (overlays.sr.support20 !== null) {
+          srItems.push({ price: overlays.sr.support20, label: '20日撐', color: '#6ee7b7' })
+        }
+        if (overlays.sr.volKeyPrice !== null && overlays.sr.volKeyLabel) {
+          srItems.push({
+            price: overlays.sr.volKeyPrice,
+            label: overlays.sr.volKeyLabel,
+            color: overlays.sr.volKeyLabel === '爆量撐' ? '#fcd34d' : '#d8b4fe',
+          })
+        }
+        for (const item of srItems) {
+          const py = candleSeries.priceToCoordinate(item.price)
+          if (py === null || py < 6 || py > mainH - 28) continue
+          const tag = document.createElement('div')
+          tag.textContent = item.label
+          tag.style.position = 'absolute'
+          tag.style.left = '6px'
+          tag.style.top = `${Math.round(py - 9)}px`
+          tag.style.padding = '0px 4px'
+          tag.style.borderRadius = '3px'
+          tag.style.fontSize = '9px'
+          tag.style.fontWeight = '600'
+          tag.style.lineHeight = '14px'
+          tag.style.background = 'rgba(14, 18, 26, 0.78)'
+          tag.style.color = item.color
+          tag.style.border = `1px solid ${item.color}44`
+          frag.appendChild(tag)
+        }
+      }
+
+      // 2. TradingView-style bottom-rail circular calendar icons (營 / 息 / 法)
+      if (history.events && history.events.length > 0) {
+        let lastEvX = -999
+        for (const ev of history.events) {
+          if (!ev.time || !candleMap.has(ev.time)) continue
+          const x = ts.timeToCoordinate(ev.time as Time)
+          if (x === null || x < 12 || x > maxX - 12) continue
+          if (Math.abs(x - lastEvX) < 22) continue
+          lastEvX = x
+
+          const badge = document.createElement('div')
+          badge.textContent = ev.short
+          badge.style.position = 'absolute'
+          badge.style.left = `${Math.round(x)}px`
+          badge.style.top = `${Math.max(8, mainH - 22)}px`
+          badge.style.transform = 'translateX(-50%)'
+          badge.style.width = '18px'
+          badge.style.height = '18px'
+          badge.style.borderRadius = '9999px'
+          badge.style.display = 'flex'
+          badge.style.alignItems = 'center'
+          badge.style.justifyContent = 'center'
+          badge.style.fontSize = '10px'
+          badge.style.fontWeight = '700'
+          badge.style.lineHeight = '1'
+          badge.style.boxShadow = '0 1px 4px rgba(0,0,0,0.6)'
+          if (ev.type === 'dividend') {
+            badge.style.background = 'rgba(88, 28, 135, 0.85)'
+            badge.style.border = '1px solid rgba(192, 132, 252, 0.85)'
+            badge.style.color = '#f3e8ff'
+          } else if (ev.type === 'conference' || ev.type === 'earnings') {
+            badge.style.background = 'rgba(120, 53, 15, 0.85)'
+            badge.style.border = '1px solid rgba(251, 191, 36, 0.85)'
+            badge.style.color = '#fef3c7'
+          } else {
+            badge.style.background = 'rgba(12, 74, 110, 0.85)'
+            badge.style.border = '1px solid rgba(56, 189, 248, 0.85)'
+            badge.style.color = '#e0f2fe'
+          }
+          frag.appendChild(badge)
+        }
+      }
+
+      // 3. Crisp HTML pill callouts for turning signals (▲突破 / ▼跌破 / ▲超賣 / ▼背離)
+      if (showSignals && candleSeries && overlays.signals.length > 0) {
+        const pillMeta: Record<
+          ChartSignalBadge['kind'],
+          { text: string; bg: string; fg: string; border: string }
+        > = {
+          breakout: {
+            text: '▲突破',
+            bg: 'rgba(246, 70, 93, 0.92)',
+            fg: '#ffffff',
+            border: 'rgba(255, 160, 175, 0.7)',
+          },
+          breakdown: {
+            text: '▼跌破',
+            bg: 'rgba(14, 203, 129, 0.92)',
+            fg: '#041c12',
+            border: 'rgba(110, 231, 183, 0.75)',
+          },
+          oversold: {
+            text: '▲超賣',
+            bg: 'rgba(245, 158, 11, 0.92)',
+            fg: '#1a1002',
+            border: 'rgba(253, 224, 71, 0.75)',
+          },
+          divergence: {
+            text: '▼背離',
+            bg: 'rgba(168, 85, 247, 0.92)',
+            fg: '#ffffff',
+            border: 'rgba(216, 180, 254, 0.75)',
+          },
+        }
+
+        // Iterate newest -> oldest so the most recent signal wins if two collide on zoom-out
+        const placedTopX: number[] = []
+        const placedBotX: number[] = []
+        for (let idx = overlays.signals.length - 1; idx >= 0; idx--) {
+          const sig = overlays.signals[idx]
+          const c = candleMap.get(sig.time)
+          if (!c) continue
+          const x = ts.timeToCoordinate(sig.time as Time)
+          if (x === null || x < 22 || x > maxX - 22) continue
+
+          const isAbove = sig.position === 'aboveBar'
+          const lane = isAbove ? placedTopX : placedBotX
+          if (lane.some((px) => Math.abs(px - x) < 42)) continue
+
+          const anchorPrice = isAbove ? c.high : c.low
+          const py = candleSeries.priceToCoordinate(anchorPrice)
+          if (py === null) continue
+
+          lane.push(x)
+          const rawTop = isAbove ? py - 42 : py + 24
+          const clampedTop = Math.max(6, Math.min(mainH - 44, rawTop))
+          const meta = pillMeta[sig.kind]
+
+          // Subtle vertical leader stem connecting the pill to the exact K-bar wick
+          const stemTop = isAbove ? clampedTop + 18 : py + 3
+          const stemBot = isAbove ? py - 3 : clampedTop
+          if (stemBot - stemTop >= 4) {
+            const stem = document.createElement('div')
+            stem.style.position = 'absolute'
+            stem.style.left = `${Math.round(x)}px`
+            stem.style.top = `${Math.round(stemTop)}px`
+            stem.style.width = '1px'
+            stem.style.height = `${Math.round(stemBot - stemTop)}px`
+            stem.style.background = meta.border
+            stem.style.opacity = '0.65'
+            frag.appendChild(stem)
+          }
+
+          const pill = document.createElement('div')
+          pill.textContent = meta.text
+          pill.style.position = 'absolute'
+          pill.style.left = `${Math.round(x)}px`
+          pill.style.top = `${Math.round(clampedTop)}px`
+          pill.style.transform = 'translateX(-50%)'
+          pill.style.padding = '1px 5px'
+          pill.style.borderRadius = '4px'
+          pill.style.fontSize = '10px'
+          pill.style.fontWeight = '700'
+          pill.style.lineHeight = '14px'
+          pill.style.whiteSpace = 'nowrap'
+          pill.style.background = meta.bg
+          pill.style.color = meta.fg
+          pill.style.border = `1px solid ${meta.border}`
+          pill.style.boxShadow = '0 2px 6px rgba(0, 0, 0, 0.55)'
+          frag.appendChild(pill)
+        }
+      }
+
       container.innerHTML = ''
       container.appendChild(frag)
     }
@@ -559,6 +964,7 @@ export function StockChart({
         volume: volMap.get(key),
         vwap: vwapMap.get(key),
         events: eventMap.get(key),
+        signals: showSignals ? overlays.signalMap.get(key) : undefined,
       })
     })
 
@@ -642,6 +1048,9 @@ export function StockChart({
     showMA20,
     showMA60,
     showBoll,
+    showSR,
+    showSignals,
+    overlays,
     subIndicator,
     colors.upHex,
     colors.downHex,
@@ -812,6 +1221,65 @@ export function StockChart({
                         BOLL
                       </button>
                     </InfoTooltip>
+                    <InfoTooltip
+                      guide={{
+                        title: '水平支撐／壓力線（20日區間 + 60日爆量主力線）',
+                        verdict: (() => {
+                          const { resistance20, support20, volKeyPrice, volKeyLabel } = overlays.sr
+                          if (lastC === undefined || resistance20 === null || support20 === null) {
+                            return '點擊可顯示／隱藏 20 日壓力、20 日支撐與爆量關鍵 K 防守價。'
+                          }
+                          const distRes = ((resistance20 - lastC) / lastC) * 100
+                          const distSup = ((lastC - support20) / lastC) * 100
+                          const keyPart =
+                            volKeyPrice !== null && volKeyLabel
+                              ? `；${volKeyLabel} ${formatPrice(volKeyPrice)}`
+                              : ''
+                          return `20日壓力 ${formatPrice(resistance20)}（距 +${distRes.toFixed(1)}%）、20日支撐 ${formatPrice(support20)}（距 -${distSup.toFixed(1)}%）${keyPart}。`
+                        })(),
+                        meaning: '紅虛線為近 20 日前高壓力、綠虛線為近 20 日前低支撐；點狀線為近 60 日最大量關鍵 K 的主力防守價（爆量撐／爆量壓）。',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowSR((v) => !v)}
+                        className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                          showSR
+                            ? 'border-rose-400/50 bg-rose-500/15 text-rose-200'
+                            : 'border-[#232936] text-slate-500'
+                        }`}
+                      >
+                        支撐壓力
+                      </button>
+                    </InfoTooltip>
+                    <InfoTooltip
+                      guide={{
+                        title: 'K 線轉折訊號（▲突破 / ▼跌破 / ▲超賣 / ▼背離）',
+                        verdict: (() => {
+                          const latest = overlays.signals[overlays.signals.length - 1]
+                          if (!latest) return '目前圖表區間內無顯著帶量突破／跌破或背離訊號。'
+                          return `最近一次訊號：${latest.time} ${latest.detail}（共標記 ${overlays.signals.length} 次，移動游標至該 K 棒可看詳情）。`
+                        })(),
+                        meaning: [
+                          '▲突破：帶量(≥1.5x)收紅突破20日高',
+                          '▼跌破：帶量跌破20日低或長黑破月線',
+                          '▲超賣：KD低檔(<25)黃金交叉',
+                          '▼背離：KD>80且OBV轉弱（v1.0實證5日跌率59.2%）',
+                        ].join('\n'),
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowSignals((v) => !v)}
+                        className={`px-2 py-0.5 text-[11px] rounded border font-medium cursor-pointer ${
+                          showSignals
+                            ? 'border-amber-400/55 bg-amber-500/15 text-amber-200'
+                            : 'border-[#232936] text-slate-500'
+                        }`}
+                      >
+                        轉折訊號
+                      </button>
+                    </InfoTooltip>
                   </>
                 )
               })()}
@@ -857,6 +1325,26 @@ export function StockChart({
               <span className="shrink-0">高 {formatPrice(hoverInfo.high)}</span>
               <span className="shrink-0">低 {formatPrice(hoverInfo.low)}</span>
               <span className="text-slate-100 font-semibold shrink-0">收 {formatPrice(hoverInfo.close)}</span>
+              {hoverInfo.signals && hoverInfo.signals.length > 0 && (
+                <span className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap">
+                  {hoverInfo.signals.map((sig, i) => (
+                    <span
+                      key={`${sig.kind}-${i}`}
+                      className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                        sig.kind === 'breakout'
+                          ? 'bg-[#f6465d]/20 text-rose-200 border-[#f6465d]/45'
+                          : sig.kind === 'breakdown'
+                            ? 'bg-[#0ecb81]/20 text-emerald-200 border-[#0ecb81]/45'
+                            : sig.kind === 'oversold'
+                              ? 'bg-amber-500/20 text-amber-200 border-amber-500/45'
+                              : 'bg-purple-500/20 text-purple-200 border-purple-500/45'
+                      }`}
+                    >
+                      {sig.detail}
+                    </span>
+                  ))}
+                </span>
+              )}
               {hoverInfo.events && hoverInfo.events.length > 0 && (
                 <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium whitespace-nowrap">
                   {hoverInfo.events.map((ev, i) => (
@@ -886,7 +1374,7 @@ export function StockChart({
           </span>
         ) : (
           <span className="text-slate-500">
-            滑動檢視每日開高低收 · 營=月營收 / 息=除息 / 法=法說 · Ctrl+滾輪縮放
+            滑動檢視每日開高低收 · 底部 營=月營收 / 息=除息 / 法=法說 · Ctrl+滾輪縮放
           </span>
         )}
       </div>
@@ -1143,7 +1631,7 @@ export function StockChart({
 
       {/* Main Chart + Sub Chart */}
       <div className="relative rounded-md border border-[#1e2433] bg-[#0e121a] overflow-hidden">
-        <div ref={monthLinesRef} className="pointer-events-none absolute inset-0 z-[1]" />
+        <div ref={monthLinesRef} className="pointer-events-none absolute inset-0 z-[4]" />
         {loading && (
           <div className="absolute inset-0 flex items-center justify-center bg-[#0e121a]/80 z-10">
             <div className="flex items-center gap-2 text-xs text-slate-300">
